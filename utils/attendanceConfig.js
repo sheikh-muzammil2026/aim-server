@@ -10,15 +10,17 @@ const MADRASA_LOCATION = {
   ADDRESS: "হবিগঞ্জ সদর, হবিগঞ্জ, বাংলাদেশ",
 };
 
-// Attendance Schedule & Rules (Teachers)
-// Office Hours: Morning 8:40 AM to 12:00 PM (12:00)
+// Attendance Schedule & Rules (Non-Residential Teachers)
+// Office Hours: Sun-Thu 8:40 AM cutoff, Saturday 9:00 AM cutoff; Departure 12:30 PM
 const ATTENDANCE_RULES = {
   OFFICE_START_HOUR: 8,
   OFFICE_START_MINUTE: 40,
   ON_TIME_CHECKIN_CUTOFF_HOUR: 8,
-  ON_TIME_CHECKIN_CUTOFF_MINUTE: 40, // <= 8:45 AM is 'On Time', > 8:45 AM is 'Late'
+  ON_TIME_CHECKIN_CUTOFF_MINUTE: 40, // Sun-Thu: <= 8:40 AM is 'On Time', > 8:40 AM is 'Late'
+  SATURDAY_CHECKIN_CUTOFF_HOUR: 9,
+  SATURDAY_CHECKIN_CUTOFF_MINUTE: 0, // Saturday: <= 9:00 AM is 'On Time', > 9:00 AM is 'Late'
   OFFICE_END_HOUR: 12,
-  OFFICE_END_MINUTE: 30, // >= 12:00 PM is 'On Time' departure, < 12:00 PM is 'Early'
+  OFFICE_END_MINUTE: 30, // >= 12:30 PM is 'On Time' departure, < 12:30 PM is 'Early'
 };
 
 // Staff Attendance Schedule & Rules (2 Terms Per Day)
@@ -128,6 +130,69 @@ function isWithinMadrasaGeofence(
 }
 
 /**
+ * Validates a YYYY-MM-DD date string strictly
+ */
+function isValidDateStr(dateStr) {
+  if (typeof dateStr !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    return false;
+  }
+  const [y, m, d] = dateStr.split("-").map(Number);
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const check = new Date(Date.UTC(y, m - 1, d));
+  return (
+    check.getUTCFullYear() === y &&
+    check.getUTCMonth() === m - 1 &&
+    check.getUTCDate() === d
+  );
+}
+
+/**
+ * Returns day of week (0=Sunday .. 5=Friday, 6=Saturday) from YYYY-MM-DD
+ */
+function getDayOfWeekFromDateStr(dateStr) {
+  if (!isValidDateStr(dateStr)) return -1;
+  const [y, m, d] = dateStr.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+}
+
+/**
+ * Adds (or subtracts) days to a YYYY-MM-DD date string safely in UTC
+ */
+function addDaysToDateStr(dateStr, deltaDays) {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getUTCDate()).padStart(2, "0");
+  return `${yy}-${mm}-${dd}`;
+}
+
+/**
+ * Expands an inclusive [startDate, endDate] range into sorted YYYY-MM-DD strings
+ */
+function expandDateRange(startDate, endDate) {
+  if (!isValidDateStr(startDate)) return [];
+  const effectiveEnd = endDate && isValidDateStr(endDate) ? endDate : startDate;
+  if (effectiveEnd < startDate) return [];
+
+  const dates = [];
+  let cursor = startDate;
+  const MAX_DAYS = 366;
+  while (cursor <= effectiveEnd && dates.length < MAX_DAYS) {
+    dates.push(cursor);
+    cursor = addDaysToDateStr(cursor, 1);
+  }
+  return dates;
+}
+
+/**
+ * Number of days in a given year & 1-based month
+ */
+function getDaysInMonth(year, month1Based) {
+  return new Date(Date.UTC(Number(year), Number(month1Based), 0)).getUTCDate();
+}
+
+/**
  * Extract time parts in Asia/Dhaka timezone (UTC+6)
  */
 function getDhakaTime(date = new Date()) {
@@ -161,9 +226,16 @@ function getDhakaTime(date = new Date()) {
 
   const dateStr = `${year}-${month}-${day}`;
   const minutesSinceMidnight = hour * 60 + minute;
+  const dayOfWeek = getDayOfWeekFromDateStr(dateStr); // 0=Sun..5=Fri, 6=Sat
 
   return {
+    year: parseInt(year, 10),
+    month: parseInt(month, 10),
+    day: parseInt(day, 10),
     dateStr,
+    dayOfWeek,
+    isFriday: dayOfWeek === 5,
+    isSaturday: dayOfWeek === 6,
     hour,
     minute,
     second,
@@ -175,15 +247,86 @@ function getDhakaTime(date = new Date()) {
 }
 
 /**
- * Evaluates arrival check-in status (Teacher)
+ * Returns whether category uses 3-shift schedule (residential / hifz)
+ */
+function isMultiShiftCategory(category) {
+  return category === "residential" || category === "hifz";
+}
+
+/**
+ * Returns whether a given YYYY-MM-DD date is a weekly non-working day for the category.
+ * Non-residential ('regular') teachers have Friday off.
+ * Residential & Hifz teachers work 2 terms on Friday (Morning & Evening).
+ */
+function isWeeklyOffDay(category, dateStr) {
+  const dow = getDayOfWeekFromDateStr(dateStr);
+  if (dow === 5 && !isMultiShiftCategory(category)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns disabled shift IDs for a given date/category.
+ * On Fridays, both Residential and Hifz teachers skip Term 2 ('shift2').
+ */
+function getDisabledShiftsForDate(category, dateOrDateStr = new Date()) {
+  if (!isMultiShiftCategory(category)) return [];
+  const dow =
+    typeof dateOrDateStr === "string"
+      ? getDayOfWeekFromDateStr(dateOrDateStr)
+      : getDhakaTime(dateOrDateStr).dayOfWeek;
+  if (dow === 5) {
+    return ["shift2"];
+  }
+  return [];
+}
+
+/**
+ * Returns active shift IDs for a given date/category.
+ */
+function getActiveShiftIdsForDate(category, dateOrDateStr = new Date()) {
+  if (!isMultiShiftCategory(category)) return [];
+  const disabled = getDisabledShiftsForDate(category, dateOrDateStr);
+  return ["shift1", "shift2", "shift3"].filter((id) => !disabled.includes(id));
+}
+
+/**
+ * Resolves effective check-in cutoff time for non-residential teachers.
+ * Saturday: 09:00 AM; Sun-Thu: 08:40 AM
+ */
+function getNonResidentialCheckInCutoff(dateOrDateStr = new Date()) {
+  const dow =
+    typeof dateOrDateStr === "string"
+      ? getDayOfWeekFromDateStr(dateOrDateStr)
+      : getDhakaTime(dateOrDateStr).dayOfWeek;
+  const isSaturday = dow === 6;
+  const hour = isSaturday
+    ? ATTENDANCE_RULES.SATURDAY_CHECKIN_CUTOFF_HOUR
+    : ATTENDANCE_RULES.ON_TIME_CHECKIN_CUTOFF_HOUR;
+  const minute = isSaturday
+    ? ATTENDANCE_RULES.SATURDAY_CHECKIN_CUTOFF_MINUTE
+    : ATTENDANCE_RULES.ON_TIME_CHECKIN_CUTOFF_MINUTE;
+  const cutoffMinutes = hour * 60 + minute;
+  return {
+    hour,
+    minute,
+    cutoffMinutes,
+    isSaturday,
+    labelEn: isSaturday ? "09:00 AM" : "08:40 AM",
+    labelBn: isSaturday ? "সকাল ০৯:০০ টা" : "সকাল ০৮:৪০ টা",
+  };
+}
+
+/**
+ * Evaluates arrival check-in status (Non-Residential Teacher)
+ * Saturday: <= 09:00 AM is 'On Time', > 09:00 AM is 'Late'
+ * Sun-Thu:  <= 08:40 AM is 'On Time', > 08:40 AM is 'Late'
  */
 function evaluateCheckInStatus(date = new Date()) {
-  const { minutesSinceMidnight } = getDhakaTime(date);
-  const cutoffMinutes =
-    ATTENDANCE_RULES.ON_TIME_CHECKIN_CUTOFF_HOUR * 60 +
-    ATTENDANCE_RULES.ON_TIME_CHECKIN_CUTOFF_MINUTE;
-
-  return minutesSinceMidnight <= cutoffMinutes ? "On Time" : "Late";
+  const dhaka = getDhakaTime(date);
+  const { cutoffMinutes } = getNonResidentialCheckInCutoff(dhaka.dateStr);
+  return dhaka.minutesSinceMidnight <= cutoffMinutes ? "On Time" : "Late";
 }
 
 /**
@@ -394,17 +537,27 @@ function getTeacherShiftRules(category) {
  * @param {Date|string|number} date
  */
 function evaluateTeacherShiftCheckIn(category, shiftId = "shift1", date = new Date()) {
-  const { minutesSinceMidnight } = getDhakaTime(date);
+  const dhaka = getDhakaTime(date);
+  const { minutesSinceMidnight, dateStr } = dhaka;
 
   if (category === "regular" || !category) {
-    const cutoffMinutes =
-      ATTENDANCE_RULES.ON_TIME_CHECKIN_CUTOFF_HOUR * 60 +
-      ATTENDANCE_RULES.ON_TIME_CHECKIN_CUTOFF_MINUTE;
-    const isLate = minutesSinceMidnight > cutoffMinutes;
+    const cutoffInfo = getNonResidentialCheckInCutoff(dateStr);
+    const isLate = minutesSinceMidnight > cutoffInfo.cutoffMinutes;
     return {
       status: isLate ? "Late" : "On Time",
       isLate,
-      cutoffMinutes,
+      cutoffMinutes: cutoffInfo.cutoffMinutes,
+      isSaturday: cutoffInfo.isSaturday,
+      cutoffLabel: cutoffInfo.labelBn,
+    };
+  }
+
+  const disabledShifts = getDisabledShiftsForDate(category, dateStr);
+  if (disabledShifts.includes(shiftId)) {
+    return {
+      status: "OFF",
+      isLate: false,
+      isDisabled: true,
     };
   }
 
@@ -421,6 +574,7 @@ function evaluateTeacherShiftCheckIn(category, shiftId = "shift1", date = new Da
   return {
     status: isLate ? "Late" : "On Time",
     isLate,
+    isDisabled: false,
     cutoffMinutes: cutoff,
     shift: shiftRule,
   };
@@ -433,7 +587,8 @@ function evaluateTeacherShiftCheckIn(category, shiftId = "shift1", date = new Da
  * @param {Date|string|number} date
  */
 function evaluateTeacherShiftCheckOut(category, shiftId = "shift1", date = new Date()) {
-  const { minutesSinceMidnight } = getDhakaTime(date);
+  const dhaka = getDhakaTime(date);
+  const { minutesSinceMidnight, dateStr } = dhaka;
 
   if (category === "regular" || !category) {
     const startOutMinutes =
@@ -443,6 +598,15 @@ function evaluateTeacherShiftCheckOut(category, shiftId = "shift1", date = new D
       status: isEarly ? "Early" : "On Time",
       isEarly,
       startOutMinutes,
+    };
+  }
+
+  const disabledShifts = getDisabledShiftsForDate(category, dateStr);
+  if (disabledShifts.includes(shiftId)) {
+    return {
+      status: "OFF",
+      isEarly: false,
+      isDisabled: true,
     };
   }
 
@@ -459,13 +623,14 @@ function evaluateTeacherShiftCheckOut(category, shiftId = "shift1", date = new D
   return {
     status: isEarly ? "Early" : "On Time",
     isEarly,
+    isDisabled: false,
     startOutMinutes: startOut,
     shift: shiftRule,
   };
 }
 
 /**
- * Determines current active shift based on time of day
+ * Determines current active shift based on time of day (skipping shift2 on Fridays)
  * @param {'regular'|'residential'|'hifz'} category
  * @param {Date|string|number} date
  */
@@ -473,11 +638,13 @@ function getActiveTeacherShift(category, date = new Date()) {
   if (category === "regular" || !category) {
     return null;
   }
-  const { minutesSinceMidnight } = getDhakaTime(date);
+  const { minutesSinceMidnight, isFriday } = getDhakaTime(date);
 
   if (category === "residential") {
     // shift1 check-out is 07:10 (430m). Up to 450m (07:30 AM), consider shift1.
     if (minutesSinceMidnight < 450) return "shift1";
+    // On Friday, shift2 is disabled — move directly to shift3 (Evening/Night)
+    if (isFriday) return "shift3";
     // shift2 check-out is 12:00 (720m). Up to 900m (15:00 / 03:00 PM), consider shift2.
     if (minutesSinceMidnight < 900) return "shift2";
     // Remaining is shift3 (evening/night).
@@ -487,6 +654,8 @@ function getActiveTeacherShift(category, date = new Date()) {
   if (category === "hifz") {
     // shift1 check-out is 09:30 (570m). Up to 630m (10:30 AM), consider shift1.
     if (minutesSinceMidnight < 630) return "shift1";
+    // On Friday, shift2 is disabled — move directly to shift3 (Evening/Night)
+    if (isFriday) return "shift3";
     // shift2 check-out is 16:20 (980m). Up to 1020m (17:00 / 05:00 PM), consider shift2.
     if (minutesSinceMidnight < 1020) return "shift2";
     // Remaining is shift3.
@@ -504,7 +673,17 @@ module.exports = {
   HIFZ_ATTENDANCE_RULES,
   calculateDistanceMeters,
   isWithinMadrasaGeofence,
+  isValidDateStr,
+  getDayOfWeekFromDateStr,
+  addDaysToDateStr,
+  expandDateRange,
+  getDaysInMonth,
   getDhakaTime,
+  isMultiShiftCategory,
+  isWeeklyOffDay,
+  getDisabledShiftsForDate,
+  getActiveShiftIdsForDate,
+  getNonResidentialCheckInCutoff,
   evaluateCheckInStatus,
   evaluateCheckOutStatus,
   evaluateStaffCheckInStatus,

@@ -72,6 +72,8 @@ async function connectDB() {
     staffCollection: database.collection("staff"),
     staffAttendanceCollection: database.collection("staffattendance"),
     teacherAttendanceCollection: database.collection("teacherattendance"),
+    offDaysCollection: database.collection("attendance_off_days"),
+    teacherLeavesCollection: database.collection("teacher_leaves"),
     parentFeedbacksCollection: database.collection("parent_feedbacks"),
   };
 
@@ -87,6 +89,26 @@ async function connectDB() {
         idxErr?.message || idxErr,
       );
     });
+
+  // শিক্ষক হাজিরা, ছুটি ও বাৎসরিক বন্ধের দিনের ইনডেক্স
+  collections.offDaysCollection
+    .createIndex({ dates: 1 }, { name: "idx_off_days_dates" })
+    .catch(() => {});
+  collections.offDaysCollection
+    .createIndex({ year: 1, startDate: 1 }, { name: "idx_off_days_year_start" })
+    .catch(() => {});
+  collections.teacherLeavesCollection
+    .createIndex(
+      { teacherEmail: 1, dates: 1 },
+      { name: "idx_teacher_leaves_email_dates" },
+    )
+    .catch(() => {});
+  collections.teacherAttendanceCollection
+    .createIndex(
+      { teacherEmail: 1, date: 1 },
+      { name: "idx_teacher_attendance_email_date" },
+    )
+    .catch(() => {});
 
   return { client, database, collections };
 }
