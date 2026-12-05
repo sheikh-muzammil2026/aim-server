@@ -1,25 +1,19 @@
-const allowedOrigins = [
-  "https://aimpurbachal.com",
-  "https://www.aimpurbachal.com",
-  "https://api.aimpurbachal.com",
-  "https://aimhabiganj.vercel.app",
-"https://aim-server.vercel.app",
-];
+const institutionConfig = require("./institutionConfig");
+
+const allowedOrigins = institutionConfig.cors.allowedOrigins;
+const allowedDomainSuffixes = institutionConfig.cors.allowedDomainSuffixes;
 
 const isOriginAllowed = (origin) => {
   if (!origin) return true;
   const cleanOrigin = origin.replace(/\/$/, "");
   return (
     allowedOrigins.includes(cleanOrigin) ||
-    cleanOrigin.endsWith(".aimpurbachal.com") ||
-    cleanOrigin.endsWith(".aimhabiganj.com") ||
-    cleanOrigin.endsWith(".vercel.app")
+    allowedDomainSuffixes.some((suffix) => cleanOrigin.endsWith(suffix))
   );
 };
 
 const corsOptions = {
   origin: function (origin, callback) {
-    // allow requests with no origin (like mobile apps, curl, postman)
     if (!origin) {
       return callback(null, true);
     }
@@ -29,7 +23,7 @@ const corsOptions = {
       callback(null, false);
     }
   },
-  credentials: true, // Authorization header / cookies পাঠানোর জন্য
+  credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: [
     "Content-Type",
@@ -46,7 +40,6 @@ const corsOptions = {
   optionsSuccessStatus: 204,
 };
 
-// Explicit preflight handler for any route
 const handlePreflight = (req, res, next) => {
   if (req.method === "OPTIONS") {
     const origin = req.headers.origin;

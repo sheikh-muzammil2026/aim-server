@@ -1,13 +1,14 @@
-// Fixed Geofence Configuration for Madrasa premises
-// As-Salam Ideal Madrasah (AIM), Habiganj Campus
+const institutionConfig = require("../config/institutionConfig");
+
+// Fixed Geofence Configuration for Madrasa premises (driven by institutionConfig)
 const MADRASA_LOCATION = {
-  LATITUDE: parseFloat(process.env.MADRASA_LAT || "24.381197"),
-  LONGITUDE: parseFloat(process.env.MADRASA_LNG || "91.416974"),
-  RADIUS_METERS: parseFloat(process.env.MADRASA_RADIUS || "200"),
-  MAX_ALLOWED_ACCURACY_METERS: 500,
-  ACCURACY_TOLERANCE_METERS: 50,
-  NAME: "আস-সালাম আইডিয়াল মাদরাসা (AIM) ক্যাম্পাস",
-  ADDRESS: "হবিগঞ্জ সদর, হবিগঞ্জ, বাংলাদেশ",
+  LATITUDE: institutionConfig.campus.latitude,
+  LONGITUDE: institutionConfig.campus.longitude,
+  RADIUS_METERS: institutionConfig.campus.radiusMeters,
+  MAX_ALLOWED_ACCURACY_METERS: institutionConfig.campus.maxAllowedAccuracyMeters,
+  ACCURACY_TOLERANCE_METERS: institutionConfig.campus.accuracyToleranceMeters,
+  NAME: institutionConfig.campus.nameBn,
+  ADDRESS: institutionConfig.address.campusAddressBn,
 };
 
 // Attendance Schedule & Rules (Non-Residential Teachers)

@@ -838,6 +838,154 @@ function studentRoutes(collections, helpers) {
     }
   });
 
+  /**
+   * অভিভাবক ডিরেক্টরি (Server-Side Filtered, Class-Ordered, Paginated Guardian List)
+   * Endpoint: GET /api/students/parents-directory?class=...&division=...&search=...&page=1&limit=30
+   */
+  router.get("/api/students/parents-directory", async (req, res) => {
+    try {
+      const {
+        class: className,
+        division,
+        search,
+        sessionYear,
+        page,
+        limit,
+      } = req.query;
+
+      const andClauses = [
+        { status: { $regex: /^approved$/i } },
+        { activity: "active" },
+      ];
+
+      if (sessionYear && sessionYear !== "all") {
+        const cleanY = sanitizeYear(sessionYear);
+        andClauses.push({ sessionYear: { $regex: new RegExp(`^${cleanY}`) } });
+      }
+      if (division && division !== "all") {
+        if (division === "preHifz") andClauses.push({ "divisionPreHifz.active": true });
+        else if (division === "hifz") andClauses.push({ "divisionHifz.active": true });
+        else if (division === "academy") andClauses.push({ "divisionAcademy.active": true });
+      }
+      if (className && className !== "all") {
+        andClauses.push({
+          $or: [
+            { "divisionAcademy.class": className },
+            { "divisionHifz.class": className },
+            { "divisionPreHifz.class": className },
+            { "officeUse.recommendedClass": className },
+          ],
+        });
+      }
+      if (search && String(search).trim()) {
+        const rx = { $regex: String(search).trim(), $options: "i" };
+        andClauses.push({
+          $or: [
+            { studentNameBangla: rx },
+            { studentNameEnglish: rx },
+            { studentId: rx },
+            { fatherNameBangla: rx },
+            { fatherNameEnglish: rx },
+            { fatherMobile: rx },
+            { motherNameBangla: rx },
+            { motherMobile: rx },
+            { guardianName: rx },
+            { guardianMobile: rx },
+          ],
+        });
+      }
+
+      const filter = { $and: andClauses };
+      const pageNum = Math.max(1, parseInt(page, 10) || 1);
+      const limitNum = Math.max(1, Math.min(500, parseInt(limit, 10) || 50));
+      const skip = (pageNum - 1) * limitNum;
+
+      const total = await studentsCollection.countDocuments(filter);
+
+      const docs = await studentsCollection
+        .find(filter)
+        .project({
+          studentId: 1,
+          roll: 1,
+          studentNameBangla: 1,
+          studentNameEnglish: 1,
+          sessionYear: 1,
+          fatherNameBangla: 1,
+          fatherNameEnglish: 1,
+          fatherMobile: 1,
+          fatherOccupation: 1,
+          motherNameBangla: 1,
+          motherMobile: 1,
+          guardianName: 1,
+          guardianMobile: 1,
+          guardianRelation: 1,
+          currentAddress: 1,
+          permanentAddress: 1,
+          divisionAcademy: 1,
+          divisionHifz: 1,
+          divisionPreHifz: 1,
+          officeUse: 1,
+        })
+        .sort({ roll: 1, studentId: 1 })
+        .collation({ locale: "en", numericOrdering: true })
+        .skip(skip)
+        .limit(limitNum)
+        .toArray();
+
+      const data = docs.map((s) => {
+        const resolvedClass =
+          (s.divisionAcademy?.active && s.divisionAcademy.class) ||
+          (s.divisionPreHifz?.active && s.divisionPreHifz.class) ||
+          (s.divisionHifz?.active && s.divisionHifz.class) ||
+          s.officeUse?.recommendedClass ||
+          "N/A";
+        const resolvedDivision = s.divisionAcademy?.active
+          ? "একাডেমিক"
+          : s.divisionPreHifz?.active
+            ? "প্রি-হিফজ"
+            : s.divisionHifz?.active
+              ? "হিফজ"
+              : "সাধারণ";
+        return {
+          _id: s._id,
+          studentId: s.studentId || "",
+          roll: s.roll || s.officeUse?.rollNumber || "",
+          studentName: s.studentNameBangla || s.studentNameEnglish || "",
+          className: resolvedClass,
+          division: resolvedDivision,
+          sessionYear: s.sessionYear || "",
+          fatherName: s.fatherNameBangla || s.fatherNameEnglish || "",
+          fatherMobile: s.fatherMobile || "",
+          fatherOccupation: s.fatherOccupation || "",
+          motherName: s.motherNameBangla || "",
+          motherMobile: s.motherMobile || "",
+          guardianName:
+            s.guardianName || s.fatherNameBangla || s.motherNameBangla || "",
+          guardianMobile:
+            s.guardianMobile || s.fatherMobile || s.motherMobile || "",
+          guardianRelation: s.guardianRelation || "পিতা",
+          address: s.currentAddress || s.permanentAddress || {},
+        };
+      });
+
+      res.status(200).json({
+        success: true,
+        total,
+        page: pageNum,
+        limit: limitNum,
+        totalPages: Math.ceil(total / limitNum) || 1,
+        data,
+      });
+    } catch (error) {
+      console.error("Parents Directory API Error:", error);
+      res.status(500).json({
+        success: false,
+        message: "অভিভাবকদের তথ্য লোড করতে ব্যর্থ হয়েছে।",
+        error: error.message,
+      });
+    }
+  });
+
   return router;
 }
 

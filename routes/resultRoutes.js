@@ -925,11 +925,102 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         console.error("Error calculating student merit position:", meritErr);
       }
 
+      // Pre-computed summary for pure presentation components (zero client-side GPA/grade logic)
+      const getSubjectGradeAndPoint = (mark, isAbs) => {
+        if (isAbs) return { grade: "অনুঃ", point: 0.0 };
+        const n = parseFloat(mark) || 0;
+        if (n >= 80) return { grade: "A+", point: 5.0 };
+        if (n >= 70) return { grade: "A", point: 4.0 };
+        if (n >= 60) return { grade: "A-", point: 3.5 };
+        if (n >= 50) return { grade: "B", point: 3.0 };
+        if (n >= 40) return { grade: "C", point: 2.0 };
+        if (n >= 33) return { grade: "D", point: 1.0 };
+        return { grade: "F", point: 0.0 };
+      };
+      const getLetterFromGpa = (g, passed) => {
+        if (!passed) return "F";
+        if (g >= 5.0) return "A+";
+        if (g >= 4.0) return "A";
+        if (g >= 3.5) return "A-";
+        if (g >= 3.0) return "B";
+        if (g >= 2.0) return "C";
+        if (g >= 1.0) return "D";
+        return "F";
+      };
+
+      const examKey =
+        currentExam === "term2" || currentExam === "২য় সাময়িক পরীক্ষা"
+          ? "term2"
+          : currentExam === "annual" || currentExam === "বার্ষিক পরীক্ষা"
+            ? "annual"
+            : "term1";
+
+      let sumMarks = 0;
+      let sumPoints = 0;
+      let absCount = 0;
+      let failCount = 0;
+
+      const subjectRows = results.map((r) => {
+        const td = r[examKey] || {};
+        const isAbs =
+          Boolean(td.isAbsent) ||
+          td.exam === "A" ||
+          td.exam === "ABS" ||
+          td.exam === "অনুঃ" ||
+          td.ct === "A" ||
+          td.ct === "ABS" ||
+          td.ct === "অনুঃ";
+        const ct = isAbs ? 0 : parseFloat(td.ct) || 0;
+        const exam = isAbs ? 0 : parseFloat(td.exam) || 0;
+        const total = isAbs ? 0 : ct + exam;
+        const { grade, point } = getSubjectGradeAndPoint(total, isAbs);
+
+        if (isAbs) {
+          absCount++;
+          failCount++;
+        } else {
+          sumMarks += total;
+          sumPoints += point;
+          if (total < 40) failCount++;
+        }
+
+        return {
+          subject: r.subject,
+          ct: isAbs ? "অনুঃ" : ct,
+          exam: isAbs ? "অনুঃ" : exam,
+          total,
+          grade,
+          point,
+          isAbsent: isAbs,
+        };
+      });
+
+      const subCount = subjectRows.length;
+      const isPassed = subCount > 0 && failCount === 0 && absCount === 0;
+      const gpa =
+        isPassed && subCount > 0
+          ? Number(Math.min(5.0, sumPoints / subCount).toFixed(2))
+          : 0.0;
+
       res.status(200).json({
         success: true,
         isPublished: isPublished,
         year: targetYear,
         meritPosition: meritPosition,
+        summary: {
+          examKey,
+          subjectCount: subCount,
+          totalMarks: sumMarks,
+          maxTotalMarks: subCount * 100,
+          percentage:
+            subCount > 0 ? Number(((sumMarks / (subCount * 100)) * 100).toFixed(2)) : 0,
+          gpa,
+          grade: getLetterFromGpa(gpa, isPassed),
+          isPassed,
+          absentCount: absCount,
+          failedCount: failCount,
+          subjectRows,
+        },
         student: {
           name:
             student.studentNameBangla || student.studentNameEnglish || "N/A",
@@ -1076,6 +1167,234 @@ function resultRoutes(collectionsOrApp, helpers, database) {
       res.status(500).json({
         success: false,
         message: "মার্কস সংরক্ষণ করতে সার্ভারে সমস্যা হয়েছে।",
+      });
+    }
+  });
+
+  /**
+   * ৫. শ্রেণিভিত্তিক সম্পূর্ণ ফলাফল ও মেধাতালিকা সামারি API (Server-Computed GPA, Grade, Merit Rank)
+   * Endpoint: GET /api/results/class-summary?class=...&year=...&examType=term1|term2|annual
+   */
+  router.get("/api/results/class-summary", async (req, res) => {
+    try {
+      const { class: studentClass, year, examType = "term1" } = req.query;
+      if (!studentClass) {
+        return res.status(400).json({
+          success: false,
+          message: "শ্রেণি (class) প্যারামিটার প্রদান করা আবশ্যক।",
+        });
+      }
+
+      const targetYear = sanitizeYear(year, "২০২৬");
+      const examKey =
+        examType === "term2" || examType === "২য় সাময়িক পরীক্ষা"
+          ? "term2"
+          : examType === "annual" || examType === "বার্ষিক পরীক্ষা"
+            ? "annual"
+            : "term1";
+
+      const classStudentQuery = {
+        $or: [
+          { "divisionAcademy.class": studentClass },
+          { "divisionHifz.class": studentClass },
+          { "divisionPreHifz.class": studentClass },
+          { "officeUse.recommendedClass": studentClass },
+          { class: studentClass },
+        ],
+        status: { $regex: /^approved$/i },
+        activity: "active",
+      };
+
+      const [students, rawMarks] = await Promise.all([
+        studentsCollection
+          .find(classStudentQuery)
+          .sort({ roll: 1, studentId: 1 })
+          .collation({ locale: "en", numericOrdering: true })
+          .toArray(),
+        marksCollection
+          .find({
+            class: studentClass,
+            year: { $regex: new RegExp(`^${targetYear}`) },
+          })
+          .toArray(),
+      ]);
+
+      const marksByStudent = {};
+      const subjectSet = new Set();
+      let isPublished = false;
+
+      rawMarks.forEach((m) => {
+        const sid = String(m.studentId);
+        if (!marksByStudent[sid]) marksByStudent[sid] = [];
+        marksByStudent[sid].push(m);
+        if (m.subject) subjectSet.add(m.subject);
+        if (
+          (m[examKey] && m[examKey].isPublished === true) ||
+          m.isPublished === true
+        ) {
+          isPublished = true;
+        }
+      });
+
+      const subjects = Array.from(subjectSet);
+
+      const getGradeInfo = (total, isAbs) => {
+        if (isAbs) return { grade: "অনুঃ", point: 0.0 };
+        if (total >= 80) return { grade: "A+", point: 5.0 };
+        if (total >= 70) return { grade: "A", point: 4.0 };
+        if (total >= 60) return { grade: "A-", point: 3.5 };
+        if (total >= 50) return { grade: "B", point: 3.0 };
+        if (total >= 40) return { grade: "C", point: 2.0 };
+        if (total >= 33) return { grade: "D", point: 1.0 };
+        return { grade: "F", point: 0.0 };
+      };
+
+      const rows = students.map((st) => {
+        const sid = String(st.studentId);
+        const deduped = deduplicateSubjectMarks(
+          marksByStudent[sid] || [],
+          studentClass
+        );
+        const subMap = {};
+        deduped.forEach((m) => {
+          subMap[m.subject] = m;
+        });
+
+        let totalMarks = 0;
+        let totalPoints = 0;
+        let absentCount = 0;
+        let failedCount = 0;
+        const subjectResults = {};
+
+        const targetSubs = subjects.length > 0 ? subjects : Object.keys(subMap);
+        targetSubs.forEach((sub) => {
+          const item = subMap[sub];
+          const td = item?.[examKey] || {};
+          const isAbs =
+            !item ||
+            Boolean(td.isAbsent) ||
+            td.exam === "A" ||
+            td.exam === "ABS" ||
+            td.exam === "অনুঃ";
+          const ct = isAbs ? 0 : parseFloat(td.ct) || 0;
+          const exam = isAbs ? 0 : parseFloat(td.exam) || 0;
+          const total = isAbs ? 0 : ct + exam;
+          const { grade, point } = getGradeInfo(total, isAbs);
+
+          if (isAbs) {
+            absentCount++;
+            failedCount++;
+          } else {
+            totalMarks += total;
+            totalPoints += point;
+            if (total < 40) failedCount++;
+          }
+
+          subjectResults[sub] = {
+            ct: isAbs ? "অনুঃ" : ct,
+            exam: isAbs ? "অনুঃ" : exam,
+            total,
+            grade,
+            point,
+            isAbsent: isAbs,
+          };
+        });
+
+        const subCount = targetSubs.length;
+        const isPassed = subCount > 0 && failedCount === 0 && absentCount === 0;
+        const gpa =
+          isPassed && subCount > 0
+            ? Number(Math.min(5.0, totalPoints / subCount).toFixed(2))
+            : 0.0;
+        const overallGrade = !isPassed
+          ? "F"
+          : gpa >= 5
+            ? "A+"
+            : gpa >= 4
+              ? "A"
+              : gpa >= 3.5
+                ? "A-"
+                : gpa >= 3
+                  ? "B"
+                  : gpa >= 2
+                    ? "C"
+                    : "D";
+
+        return {
+          _id: st._id,
+          studentId: sid,
+          roll: st.roll || st.officeUse?.rollNumber || "N/A",
+          studentName:
+            st.studentNameBangla || st.studentNameEnglish || "N/A",
+          fatherName: st.fatherNameBangla || "",
+          className: studentClass,
+          subjectResults,
+          totalMarks,
+          maxTotalMarks: subCount * 100,
+          percentage:
+            subCount > 0
+              ? Number(((totalMarks / (subCount * 100)) * 100).toFixed(2))
+              : 0,
+          gpa,
+          grade: overallGrade,
+          isPassed,
+          absentCount,
+          failedCount,
+          meritPosition: null,
+        };
+      });
+
+      // Rank passed students by totalMarks DESC -> gpa DESC -> roll ASC
+      const passed = rows
+        .filter((r) => r.isPassed)
+        .sort((a, b) => {
+          if (b.totalMarks !== a.totalMarks) return b.totalMarks - a.totalMarks;
+          if (Math.abs(b.gpa - a.gpa) > 0.001) return b.gpa - a.gpa;
+          return (parseInt(a.roll, 10) || 999999) - (parseInt(b.roll, 10) || 999999);
+        });
+
+      passed.forEach((st, idx) => {
+        if (idx > 0 && st.totalMarks === passed[idx - 1].totalMarks) {
+          st.meritPosition = passed[idx - 1].meritPosition;
+        } else {
+          st.meritPosition = idx + 1;
+        }
+      });
+
+      const totalStudents = rows.length;
+      const passedCount = passed.length;
+      const failedCount = totalStudents - passedCount;
+      const gpa5Count = passed.filter((r) => r.gpa >= 5.0).length;
+      const highestMarks = passed[0]?.totalMarks || 0;
+
+      res.status(200).json({
+        success: true,
+        meta: {
+          className: studentClass,
+          year: targetYear,
+          examType: examKey,
+          isPublished,
+          subjects,
+        },
+        stats: {
+          totalStudents,
+          passedCount,
+          failedCount,
+          passRate:
+            totalStudents > 0
+              ? Number(((passedCount / totalStudents) * 100).toFixed(2))
+              : 0,
+          gpa5Count,
+          highestMarks,
+        },
+        data: rows,
+      });
+    } catch (error) {
+      console.error("Class Result Summary Error:", error);
+      res.status(500).json({
+        success: false,
+        message: "শ্রেণিভিত্তিক ফলাফল সামারি প্রস্তুত করতে সমস্যা হয়েছে।",
+        error: error.message,
       });
     }
   });

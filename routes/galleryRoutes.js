@@ -1,6 +1,10 @@
 const express = require("express");
 const { ObjectId } = require("mongodb");
 const { requireAdmin } = require("../middleware/authMiddleware");
+const {
+  cleanString,
+  stripDangerousFields,
+} = require("../utils/validationHelpers");
 
 function galleryRoutes(collections, authHelpers = {}) {
   const router = express.Router();
@@ -13,14 +17,43 @@ function galleryRoutes(collections, authHelpers = {}) {
    */
   router.post("/api/gallery", adminOnly, async (req, res) => {
     try {
-      const newItem = req.body;
-      newItem.createdAt = new Date();
+      const sanitized = stripDangerousFields(req.body);
+      const type = cleanString(sanitized.type, "photo").toLowerCase();
+      const mediaUrl = cleanString(
+        sanitized.url || sanitized.imageUrl || sanitized.videoUrl
+      );
+
+      if (!["photo", "video"].includes(type)) {
+        return res.status(400).json({
+          success: false,
+          message: "মিডিয়া ধরন অবশ্যই 'photo' অথবা 'video' হতে হবে।",
+        });
+      }
+
+      if (!mediaUrl) {
+        return res.status(400).json({
+          success: false,
+          message: "ছবি বা ভিডিওর বৈধ লিংক প্রদান করা আবশ্যক।",
+        });
+      }
+
+      const newItem = {
+        ...sanitized,
+        type,
+        title: cleanString(sanitized.title, "গ্যালারি মিডিয়া"),
+        category: cleanString(sanitized.category, "সাধারণ"),
+        description: cleanString(sanitized.description),
+        url: mediaUrl,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
 
       const result = await galleryCollection.insertOne(newItem);
       res.status(201).json({
         success: true,
         message: "আইটেমটি গ্যালারিতে সফলভাবে যোগ করা হয়েছে!",
         insertedId: result.insertedId,
+        data: { _id: result.insertedId, ...newItem },
       });
     } catch (error) {
       res

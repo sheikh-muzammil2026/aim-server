@@ -1,6 +1,7 @@
 require("dotenv").config();
 const { MongoClient, ServerApiVersion } = require("mongodb");
 const dns = require("node:dns");
+const institutionConfig = require("./institutionConfig");
 
 try {
   dns.setDefaultResultOrder("ipv4first");
@@ -38,7 +39,7 @@ async function connectDB() {
     }
   }
 
-  database = client.db("aimhabiganj");
+  database = client.db(institutionConfig.dbName);
 
   // কালেকশনসমূহ
   collections = {

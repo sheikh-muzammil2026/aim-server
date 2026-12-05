@@ -10,6 +10,7 @@ const {
   MADRASA_LOCATION,
 } = require("../utils/attendanceConfig");
 const { getOffDayForDate, getOffDaysMapForMonth } = require("../utils/offDayHelpers");
+const institutionConfig = require("../config/institutionConfig");
 
 function staffRoutes(collections, authHelpers, database) {
   const router = express.Router();
@@ -384,7 +385,7 @@ function staffRoutes(collections, authHelpers, database) {
           finalStaffId = existing.staffId;
         } else {
           const count = await staffCollection.countDocuments();
-          finalStaffId = "ID NO-AIM ST-" + String(count + 1).padStart(3, "0");
+          finalStaffId = `ID NO-${institutionConfig.name.short} ST-${String(count + 1).padStart(3, "0")}`;
         }
       }
 
@@ -1017,7 +1018,7 @@ function staffRoutes(collections, authHelpers, database) {
 
       const staffList = rawStaff.map((s, index) => {
         const idStr = s._id ? s._id.toString() : "staff-" + (index + 1);
-        const fallbackStaffId = "ID NO-AIM ST-" + String(index + 1).padStart(3, "0");
+        const fallbackStaffId = `ID NO-${institutionConfig.name.short} ST-${String(index + 1).padStart(3, "0")}`;
 
         return {
           _id: idStr,
@@ -1077,7 +1078,7 @@ function staffRoutes(collections, authHelpers, database) {
 
       const count = await staffCollection.countDocuments();
       const staffId =
-        body.staffId || `ID NO-AIM ST-${String(count + 1).padStart(3, "0")}`;
+        body.staffId || `ID NO-${institutionConfig.name.short} ST-${String(count + 1).padStart(3, "0")}`;
 
       const newDoc = {
         fullName: body.fullName.trim(),

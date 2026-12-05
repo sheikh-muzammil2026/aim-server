@@ -1,4 +1,5 @@
 const express = require("express");
+const { ObjectId } = require("mongodb");
 
 const EN_TO_BN = {
   0: "০",
@@ -401,16 +402,73 @@ function parentFeedbackRoutes(collections, authHelpers, database) {
         .sort({ createdAt: -1 })
         .toArray();
 
+      const allSyllabus = await syllabusCollection
+        .find({})
+        .sort({ order: 1 })
+        .toArray();
+      const classes = [];
+      const classSubjects = {};
+      allSyllabus.forEach((item) => {
+        if (item.class) {
+          if (!classes.includes(item.class)) classes.push(item.class);
+          classSubjects[item.class] = Array.isArray(item.subjects)
+            ? item.subjects
+            : [];
+        }
+      });
+
       res.status(200).json({
         success: true,
         total: feedbacks.length,
         data: feedbacks,
+        classes,
+        classSubjects,
       });
     } catch (error) {
       console.error("Admin fetch parent feedbacks error:", error);
       res.status(500).json({
         success: false,
         message: "মতামত তালিকা লোড করতে সমস্যা হয়েছে।",
+      });
+    }
+  });
+
+  /**
+   * 5. ADMIN-ONLY DELETE FEEDBACK ENDPOINT
+   * DELETE /api/parent-feedback/:id
+   */
+  router.delete("/api/parent-feedback/:id", async (req, res) => {
+    try {
+      const authUser = await getAuthUser(req);
+      if (!isAdminUser(authUser)) {
+        return res.status(403).json({
+          success: false,
+          message: "অ্যাক্সেস অনুমোদিত নয়। শুধুমাত্র অ্যাডমিন মতামত মুছতে পারবেন।",
+        });
+      }
+      const { id } = req.params;
+      if (!ObjectId.isValid(id)) {
+        return res
+          .status(400)
+          .json({ success: false, message: "অকার্যকর আইডি ফর্ম্যাট।" });
+      }
+      const result = await parentFeedbacksCollection.deleteOne({
+        _id: new ObjectId(id),
+      });
+      if (result.deletedCount === 0) {
+        return res
+          .status(404)
+          .json({ success: false, message: "মতামতটি পাওয়া যায়নি।" });
+      }
+      res.status(200).json({
+        success: true,
+        message: "মতামতটি সফলভাবে মুছে ফেলা হয়েছে।",
+      });
+    } catch (error) {
+      console.error("Delete parent feedback error:", error);
+      res.status(500).json({
+        success: false,
+        message: "মতামত মুছে ফেলতে সমস্যা হয়েছে।",
       });
     }
   });

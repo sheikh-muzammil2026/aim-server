@@ -1,4 +1,5 @@
 const express = require("express");
+const institutionConfig = require("../config/institutionConfig");
 const { ObjectId } = require("mongodb");
 const {
   isWithinMadrasaGeofence,
@@ -62,7 +63,7 @@ function teacherRoutes(collections) {
     if (customId && !/^[a-f\d]{24}$/i.test(customId)) {
       return customId;
     }
-    return `AIM-T-${String(index + 1).padStart(3, "0")}`;
+    return `${institutionConfig.name.short}-T-${String(index + 1).padStart(3, "0")}`;
   }
 
   /**
@@ -520,7 +521,7 @@ function teacherRoutes(collections) {
     const resolvedTeacherId =
       customId && !/^[a-f\d]{24}$/i.test(customId)
         ? customId
-        : `AIM-T-${String(teacher._id || "001").slice(-4).toUpperCase()}`;
+        : `${institutionConfig.name.short}-T-${String(teacher._id || "001").slice(-4).toUpperCase()}`;
 
     const normDesignation = normalizeDesignation(teacher.designation);
 

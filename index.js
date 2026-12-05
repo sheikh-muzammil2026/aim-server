@@ -6,6 +6,7 @@ const cors = require("cors");
 // 1. Config & Utilities
 // const { corsOptions, handlePreflight } = require("./config/corsOptions");
 const { connectDB } = require("./config/db");
+const institutionConfig = require("./config/institutionConfig");
 const { createAuthHelpers } = require("./utils/authHelpers");
 const { errorHandler, notFoundHandler } = require("./middleware/errorHandler");
 
@@ -25,6 +26,8 @@ const routineRoutes = require("./routes/routineRoutes");
 const syllabusRoutes = require("./routes/syllabusRoutes");
 const resultRoutes = require("./routes/resultRoutes");
 const parentFeedbackRoutes = require("./routes/parentFeedbackRoutes");
+const adminDashboardRoutes = require("./routes/adminDashboardRoutes");
+const assistantRoutes = require("./routes/assistantRoutes");
 
 // 3. Domain Modules
 const administrationRoutes = require("./routes/administrationRoutes");
@@ -64,6 +67,8 @@ async function run() {
     app.use(syllabusRoutes(collections, authHelpers, database));
     app.use(resultRoutes(collections, authHelpers, database));
     app.use(parentFeedbackRoutes(collections, authHelpers, database));
+    app.use(adminDashboardRoutes(collections, authHelpers, database));
+    app.use(assistantRoutes(collections, authHelpers, database));
 
     // Mount Existing Domain Modules
     administrationRoutes(app, database);
@@ -73,7 +78,7 @@ async function run() {
 
     // মূল রুট
     app.get("/", (req, res) => {
-      res.send("As-Salam Ideal Madrasah  (AIM) Server is Running!");
+      res.send(`${institutionConfig.name.fullEn} Server is Running!`);
     });
 
     // গ্লোবাল এরর হ্যান্ডলার (CORS ত্রুটি সহ) ও 404 Fallback

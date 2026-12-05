@@ -906,6 +906,133 @@ function examRoutes(collections, helpers, database) {
     }
   });
 
+  /**
+   * হল ম্যাপ ও সিট স্টিকার ডেটা (Server-Grouped Hall -> Bench -> Seats)
+   * Endpoint: GET /api/seat-plan/hall-map?hallNo=...&year=...
+   */
+  router.get("/api/seat-plan/hall-map", async (req, res) => {
+    try {
+      const { hallNo: filterHall, year, sessionYear } = req.query;
+
+      const bnToEn = (str) => {
+        if (!str && str !== 0) return "";
+        const map = { "০": "0", "১": "1", "২": "2", "৩": "3", "৪": "4", "৫": "5", "৬": "6", "৭": "7", "৮": "8", "৯": "9" };
+        return String(str).replace(/[০-৯]/g, (d) => map[d] || d);
+      };
+
+      const extractNum = (v) => {
+        const m = bnToEn(v).match(/\d+/);
+        return m ? parseInt(m[0], 10) : 0;
+      };
+
+      const [students, seatPlans] = await Promise.all([
+        studentsCollection
+          .find({
+            status: { $regex: /^approved$/i },
+            activity: { $regex: /^active$/i },
+          })
+          .sort({ roll: 1, studentId: 1 })
+          .collation({ locale: "en", numericOrdering: true })
+          .toArray(),
+        seatPlansCollection.find({}).toArray(),
+      ]);
+
+      const seatMap = new Map();
+      seatPlans.forEach((sp) => {
+        if (sp.studentId) seatMap.set(String(sp.studentId), sp);
+      });
+
+      const targetYearEn = (year || sessionYear)
+        ? bnToEn(sanitizeYear(String(year || sessionYear)))
+        : "";
+
+      const halls = {};
+      let assignedCount = 0;
+      let unassignedCount = 0;
+
+      students.forEach((st) => {
+        if (targetYearEn && targetYearEn !== "all") {
+          const sy = bnToEn(sanitizeYear(String(st.sessionYear || "")));
+          if (sy && sy !== targetYearEn) return;
+        }
+
+        const sp = seatMap.get(String(st.studentId)) || {};
+        const hall = String(
+          sp.room || sp.building || st.seatPlan?.hallNo || st.hallNo || ""
+        ).trim();
+        const seatNo = String(
+          sp.seatNo || st.seatPlan?.seatNo || st.seatNo || ""
+        ).trim();
+        const benchNo = String(
+          sp.benchNo || st.seatPlan?.benchNo || st.benchNo || ""
+        ).trim();
+
+        if (!hall || !seatNo) {
+          unassignedCount++;
+          return;
+        }
+
+        if (filterHall && filterHall !== "all" && bnToEn(hall) !== bnToEn(filterHall)) {
+          return;
+        }
+
+        const className =
+          (st.divisionPreHifz?.active && st.divisionPreHifz.class) ||
+          (st.divisionHifz?.active && st.divisionHifz.class) ||
+          (st.divisionAcademy?.active && st.divisionAcademy.class) ||
+          st.officeUse?.recommendedClass ||
+          "N/A";
+
+        assignedCount++;
+        if (!halls[hall]) halls[hall] = [];
+        halls[hall].push({
+          _id: st._id,
+          studentId: st.studentId,
+          studentName: st.studentNameBangla || st.studentNameEnglish || "N/A",
+          roll: st.roll || st.officeUse?.rollNumber || "N/A",
+          className,
+          hallNo: hall,
+          benchNo: benchNo || "",
+          seatNo,
+          seatNum: extractNum(seatNo),
+        });
+      });
+
+      const formattedHalls = Object.keys(halls)
+        .sort((a, b) => extractNum(a) - extractNum(b))
+        .map((hallKey) => {
+          const seats = halls[hallKey].sort((a, b) => a.seatNum - b.seatNum);
+          const classCounts = {};
+          seats.forEach((s) => {
+            classCounts[s.className] = (classCounts[s.className] || 0) + 1;
+          });
+          return {
+            hallNo: hallKey,
+            totalSeats: seats.length,
+            classCounts,
+            seats,
+          };
+        });
+
+      res.status(200).json({
+        success: true,
+        stats: {
+          totalHalls: formattedHalls.length,
+          assignedCount,
+          unassignedCount,
+        },
+        halls: formattedHalls,
+      });
+    } catch (error) {
+      console.error("Hall Map API Error:", error);
+      res.status(500).json({
+        success: false,
+        message: "হল ম্যাপের তথ্য প্রস্তুত করতে সমস্যা হয়েছে।",
+        error: error.message,
+      });
+    }
+  });
+
   return router;
 }
 

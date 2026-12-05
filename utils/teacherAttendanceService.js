@@ -12,6 +12,7 @@ const {
   HIFZ_ATTENDANCE_RULES,
 } = require("./attendanceConfig");
 const { getOffDaysMapForRange } = require("./offDayHelpers");
+const institutionConfig = require("../config/institutionConfig");
 
 function escapeRegex(str = "") {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -602,7 +603,7 @@ function buildMonthlyTeacherSheets({
 
     const sheetObj = {
       mongoId: teacher._id ? teacher._id.toString() : `teacher-${i + 1}`,
-      teacherId: teacher.teacherId || `AIM-T-${String(i + 1).padStart(3, "0")}`,
+      teacherId: teacher.teacherId || `${institutionConfig.name.short}-T-${String(i + 1).padStart(3, "0")}`,
       rawTeacherId: teacher.rawTeacherId || "",
       teacherName: teacher.fullName || teacher.name || "নাম পাওয়া যায়নি",
       teacherEmail: teacher.email || "",
