@@ -5,6 +5,7 @@
 
 const ABSENT_TOKENS = new Set([
   "A",
+  "AB",
   "ABS",
   "ABSENT",
   "অনুঃ",
@@ -225,6 +226,7 @@ function evaluateStudentForModelTestMerit(studentSubjectMarks = []) {
       totalMarks: 0,
       average: 0,
       isAbsentAll: true,
+      isPartialAbsent: false,
       hasAnyPresent: false,
       totalSubs: 0,
     };
@@ -245,10 +247,12 @@ function evaluateStudentForModelTestMerit(studentSubjectMarks = []) {
   });
 
   const isAbsentAll = absentCount === mtSubjects.length && mtSubjects.length > 0;
+  const isPartialAbsent = absentCount > 0 && absentCount < mtSubjects.length;
   return {
     totalMarks,
     average: mtSubjects.length > 0 ? totalMarks / mtSubjects.length : 0,
     isAbsentAll,
+    isPartialAbsent,
     hasAnyPresent: presentCount > 0,
     totalSubs: mtSubjects.length,
   };
@@ -277,6 +281,9 @@ function evaluateStudentForMerit(studentSubjectMarks = [], examKey = "term1") {
       totalMarks: 0,
       gpa: 0.0,
       isPassed: false,
+      hasFailed: false,
+      isAbsentAll: true,
+      isPartialAbsent: false,
       absentSubsCount: 0,
       totalSubs: 0,
     };
@@ -302,7 +309,6 @@ function evaluateStudentForMerit(studentSubjectMarks = [], examKey = "term1") {
       const is3rdAbsent = s3.status === "absent" || s3.status === "empty";
       if (is3rdAbsent) {
         absentSubsCount++;
-        hasFailedSub = true;
         return;
       }
 
@@ -330,7 +336,6 @@ function evaluateStudentForMerit(studentSubjectMarks = [], examKey = "term1") {
       const state = getSemesterMarkState(getTermDataForKey(item, examKey));
       if (state.status === "absent" || state.status === "empty") {
         absentSubsCount++;
-        hasFailedSub = true;
       } else if (state.total < 40) {
         hasFailedSub = true;
         totalMarks += state.total;
@@ -354,6 +359,9 @@ function evaluateStudentForMerit(studentSubjectMarks = [], examKey = "term1") {
     totalMarks,
     gpa,
     isPassed,
+    hasFailed: hasFailedSub,
+    isAbsentAll,
+    isPartialAbsent,
     absentSubsCount,
     totalSubs,
   };

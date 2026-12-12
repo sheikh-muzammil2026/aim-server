@@ -1,9 +1,14 @@
 const express = require("express");
-const { sortSubjectsByClassOrder } = require("../utils/subjectConfig");
+const {
+  CLASS_FOUR_EXCLUDED_BGS_NAMES,
+  isExcludedSubjectForClass,
+  sortSubjectsByClassOrder,
+} = require("../utils/subjectConfig");
 const {
   evaluateStudentForMerit,
   evaluateStudentForModelTestMerit,
   getSemesterMarkState,
+  isAbsentToken,
   isModelTestOnlyRecord,
   normalizeExamKey,
   shouldExcludeSpokenEnglishForTerm,
@@ -108,8 +113,15 @@ function resultRoutes(collectionsOrApp, helpers, database) {
    * একই বিষয়ে একাধিক রেকর্ড থাকলে বর্তমান ক্লাস, পাবলিশড স্ট্যাটাস এবং সর্বশেষ আপডেটকৃত এন্ট্রিটি রাখা হয়।
    */
   const deduplicateSubjectMarks = (marksArray = [], preferredClass = "") => {
-    if (!Array.isArray(marksArray) || marksArray.length <= 1) {
-      return Array.isArray(marksArray) ? marksArray : [];
+    if (!Array.isArray(marksArray) || marksArray.length === 0) {
+      return [];
+    }
+
+    const filteredArray = marksArray.filter(
+      (item) => !isExcludedSubjectForClass(item, preferredClass || item?.class),
+    );
+    if (filteredArray.length <= 1) {
+      return filteredArray;
     }
 
     const getScore = (item) => {
@@ -137,7 +149,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
       return Number.isFinite(t) ? t : 0;
     };
 
-    const sorted = [...marksArray].sort((a, b) => {
+    const sorted = [...filteredArray].sort((a, b) => {
       const scoreDiff = getScore(a) - getScore(b);
       if (scoreDiff !== 0) return scoreDiff;
       return getTimestamp(a) - getTimestamp(b);
@@ -258,6 +270,13 @@ function resultRoutes(collectionsOrApp, helpers, database) {
       const examKey = normalizeExamKey(examType);
 
       const targetPublished = Boolean(isPublished);
+      if (isExcludedSubjectForClass(subject, studentClass)) {
+        return res.status(400).json({
+          success: false,
+          message: "চতুর্থ শ্রেণির জন্য এই বিষয়টি প্রযোজ্য নয়।",
+        });
+      }
+
       const academicYear = sanitizeYear(year, "২০২৬");
 
       const filter = {
@@ -438,6 +457,13 @@ function resultRoutes(collectionsOrApp, helpers, database) {
     try {
       const { class: studentClass, examType, term, year } = req.query;
       const currentExam = examType || term;
+      if (isExcludedSubjectForClass(subject, studentClass)) {
+        return res.status(400).json({
+          success: false,
+          message: "চতুর্থ শ্রেণির জন্য এই বিষয়টি প্রযোজ্য নয়।",
+        });
+      }
+
       const academicYear = sanitizeYear(year, "২০২৬");
 
       const filter = {
@@ -498,6 +524,17 @@ function resultRoutes(collectionsOrApp, helpers, database) {
       }
 
       const cleanYear = sanitizeYear(year, "২০২৬");
+
+      if (isExcludedSubjectForClass(subject, studentClass)) {
+        return res.status(200).json({
+          success: true,
+          isPublished: false,
+          isCTPublished: false,
+          isModelTestPublished: false,
+          data: [],
+        });
+      }
+
       const query = {
         class: studentClass,
         subject: subject,
@@ -773,6 +810,15 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
+      andClauses.push({
+        $nor: [
+          {
+            class: "চতুর্থ",
+            subject: { $in: CLASS_FOUR_EXCLUDED_BGS_NAMES },
+          },
+        ],
+      });
+
       const filter = andClauses.length > 0 ? { $and: andClauses } : {};
 
       const pageNum = Math.max(1, parseInt(page, 10) || 1);
@@ -1023,7 +1069,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
               studentClass,
             );
             const mtEval = evaluateStudentForModelTestMerit(studentSubjectMarks);
-            if (!mtEval.isAbsentAll && mtEval.totalMarks > 0) {
+            if (!mtEval.isAbsentAll && !mtEval.isPartialAbsent && mtEval.totalMarks > 0) {
               mtCalculations.push({
                 studentId: sid,
                 roll: cs.roll || "999999",
@@ -1100,7 +1146,6 @@ function resultRoutes(collectionsOrApp, helpers, database) {
 
         if (isAbs) {
           absCount++;
-          failCount++;
         } else {
           sumMarks += total;
           sumPoints += point;
@@ -1111,19 +1156,38 @@ function resultRoutes(collectionsOrApp, helpers, database) {
           subject: r.subject,
           ct: isAbs ? "অনুপস্থিত" : ct,
           exam: isAbs ? "অনুপস্থিত" : exam,
-          total,
+          total: isAbs ? "অনুপস্থিত" : total,
           grade,
-          point,
+          point: isAbs ? "-" : point,
           isAbsent: isAbs,
         };
       });
 
       const subCount = subjectRows.length;
-      const isPassed = subCount > 0 && failCount === 0 && absCount === 0;
+      const isAbsentAll = subCount === 0 || absCount === subCount;
+      const isPartialAbsent = absCount > 0 && absCount < subCount;
+      const hasFailed = failCount > 0;
+      const isPassed = subCount > 0 && !hasFailed && absCount === 0;
       const gpa =
         isPassed && subCount > 0
           ? Number(Math.min(5.0, sumPoints / subCount).toFixed(2))
-          : 0.0;
+          : hasFailed
+            ? 0.0
+            : "-";
+      const summaryGrade = isPassed
+        ? getLetterFromGpa(gpa, true)
+        : hasFailed
+          ? "F"
+          : isAbsentAll
+            ? "অনুঃ"
+            : "অসম্পূর্ণ";
+      const summaryStatus = isPassed
+        ? "উত্তীর্ণ"
+        : hasFailed
+          ? "অকৃতকার্য"
+          : isAbsentAll
+            ? "অনুপস্থিত"
+            : "অসম্পূর্ণ";
 
       res.status(200).json({
         success: true,
@@ -1141,8 +1205,12 @@ function resultRoutes(collectionsOrApp, helpers, database) {
           percentage:
             subCount > 0 ? Number(((sumMarks / (subCount * 100)) * 100).toFixed(2)) : 0,
           gpa,
-          grade: getLetterFromGpa(gpa, isPassed),
+          grade: summaryGrade,
+          status: summaryStatus,
           isPassed,
+          hasFailed,
+          isAbsentAll,
+          isPartialAbsent,
           absentCount: absCount,
           failedCount: failCount,
           subjectRows,
@@ -1197,6 +1265,13 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
+      if (isExcludedSubjectForClass(subject, studentClass)) {
+        return res.status(400).json({
+          success: false,
+          message: "চতুর্থ শ্রেণির জন্য এই বিষয়টি প্রযোজ্য নয়।",
+        });
+      }
+
       const academicYear = sanitizeYear(year, "২০২৬");
 
       // অথেনটিকেশন ও টিচার ক্রেডেনশিয়াল নির্ধারণ
@@ -1243,16 +1318,12 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      // 'A' বা 'Abs' হলে স্ট্রিং হিসেবে রাখবে, সংখ্যা হলে Float করবে, খালি হলে null করবে
+      // অনুপস্থিত টোকেন ('A', 'AB', 'ABS', 'ABSENT', 'অনুঃ', 'অনুপস্থিত') হলে 'A' হিসেবে রাখবে, সংখ্যা হলে Float করবে (0 সহ), খালি হলে null করবে
       const parseMark = (mark) => {
         if (mark === "" || mark === null || mark === undefined) return null;
 
-        if (
-          typeof mark === "string" &&
-          (mark.trim().toUpperCase() === "A" ||
-            mark.trim().toUpperCase() === "ABS")
-        ) {
-          return mark.trim().toUpperCase();
+        if (isAbsentToken(mark)) {
+          return "A";
         }
 
         const parsed = parseFloat(mark);
@@ -1382,6 +1453,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
       const subjectSet = new Set();
 
       rawMarks.forEach((m) => {
+        if (isExcludedSubjectForClass(m, studentClass)) return;
         const sid = String(m.studentId);
         if (!marksByStudent[sid]) marksByStudent[sid] = [];
         marksByStudent[sid].push(m);
@@ -1448,7 +1520,6 @@ function resultRoutes(collectionsOrApp, helpers, database) {
 
           if (isAbs) {
             absentCount++;
-            failedCount++;
           } else {
             totalMarks += total;
             totalPoints += point;
@@ -1458,21 +1529,30 @@ function resultRoutes(collectionsOrApp, helpers, database) {
           subjectResults[sub] = {
             ct: isAbs ? "অনুপস্থিত" : ct,
             exam: isAbs ? "অনুপস্থিত" : exam,
-            total,
+            total: isAbs ? "অনুপস্থিত" : total,
             grade,
-            point,
+            point: isAbs ? "-" : point,
             isAbsent: isAbs,
           };
         });
 
         const subCount = targetSubs.length;
-        const isPassed = subCount > 0 && failedCount === 0 && absentCount === 0;
+        const isAbsentAll = subCount === 0 || absentCount === subCount;
+        const isPartialAbsent = absentCount > 0 && absentCount < subCount;
+        const hasFailed = failedCount > 0;
+        const isPassed = subCount > 0 && !hasFailed && absentCount === 0;
         const gpa =
           isPassed && subCount > 0
             ? Number(Math.min(5.0, totalPoints / subCount).toFixed(2))
-            : 0.0;
+            : hasFailed
+              ? 0.0
+              : "-";
         const overallGrade = !isPassed
-          ? "F"
+          ? hasFailed
+            ? "F"
+            : isAbsentAll
+              ? "অনুঃ"
+              : "অসম্পূর্ণ"
           : gpa >= 5
             ? "A+"
             : gpa >= 4
@@ -1484,6 +1564,13 @@ function resultRoutes(collectionsOrApp, helpers, database) {
                   : gpa >= 2
                     ? "C"
                     : "D";
+        const status = isPassed
+          ? "উত্তীর্ণ"
+          : hasFailed
+            ? "অকৃতকার্য"
+            : isAbsentAll
+              ? "অনুপস্থিত"
+              : "অসম্পূর্ণ";
 
         return {
           _id: st._id,
@@ -1502,7 +1589,11 @@ function resultRoutes(collectionsOrApp, helpers, database) {
               : 0,
           gpa,
           grade: overallGrade,
+          status,
           isPassed,
+          hasFailed,
+          isAbsentAll,
+          isPartialAbsent,
           absentCount,
           failedCount,
           meritPosition: null,
@@ -1528,7 +1619,13 @@ function resultRoutes(collectionsOrApp, helpers, database) {
 
       const totalStudents = rows.length;
       const passedCount = passed.length;
-      const failedCount = totalStudents - passedCount;
+      const absentStudentsCount = rows.filter((r) => r.isAbsentAll).length;
+      const failedStudentsCount = rows.filter(
+        (r) => !r.isAbsentAll && r.hasFailed,
+      ).length;
+      const incompleteStudentsCount = rows.filter(
+        (r) => !r.isAbsentAll && !r.hasFailed && r.isPartialAbsent,
+      ).length;
       const gpa5Count = passed.filter((r) => r.gpa >= 5.0).length;
       const highestMarks = passed[0]?.totalMarks || 0;
 
@@ -1545,10 +1642,17 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         stats: {
           totalStudents,
           passedCount,
-          failedCount,
+          failedCount: failedStudentsCount,
+          absentCount: absentStudentsCount,
+          incompleteCount: incompleteStudentsCount,
           passRate:
-            totalStudents > 0
-              ? Number(((passedCount / totalStudents) * 100).toFixed(2))
+            totalStudents - absentStudentsCount > 0
+              ? Number(
+                  (
+                    (passedCount / (totalStudents - absentStudentsCount)) *
+                    100
+                  ).toFixed(2),
+                )
               : 0,
           gpa5Count,
           highestMarks,
