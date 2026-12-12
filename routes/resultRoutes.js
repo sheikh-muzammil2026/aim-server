@@ -7,11 +7,15 @@ const {
 const {
   evaluateStudentForMerit,
   evaluateStudentForModelTestMerit,
+  getInstitutionalOverallGrade,
+  getInstitutionalSubjectGrade,
   getSemesterMarkState,
   isAbsentToken,
   isModelTestOnlyRecord,
   normalizeExamKey,
+  roundMark,
   shouldExcludeSpokenEnglishForTerm,
+  validateMarkEntry,
 } = require("../utils/resultCalculations");
 
 function resultRoutes(collectionsOrApp, helpers, database) {
@@ -881,15 +885,35 @@ function resultRoutes(collectionsOrApp, helpers, database) {
 
       const targetYear = sanitizeYear(year, "২০২৬");
 
-      // studentId দিয়ে শিক্ষার্থী খোঁজা
+      const bnToEnDigits = (str = "") =>
+        String(str).replace(/[০-৯]/g, (d) => "০১২৩৪৫৬৭৮৯".indexOf(d));
+      const cleanStudentId = bnToEnDigits(String(studentId || "").trim());
+      const strippedDigits = cleanStudentId.replace(/^0+/, "");
+      const idFallbackRegex =
+        strippedDigits && /^\d+$/.test(strippedDigits)
+          ? new RegExp(`^0*${strippedDigits}$`)
+          : null;
+
+      // studentId দিয়ে শিক্ষার্থী খোঁজা (exact match অগ্রাধিকার, এরপর লিডিং-জিরো ফলব্যাক)
       let student = await studentsCollection.findOne({
-        studentId: String(studentId),
+        studentId: cleanStudentId,
       });
+      if (!student && idFallbackRegex) {
+        student = await studentsCollection.findOne({
+          studentId: { $regex: idFallbackRegex },
+        });
+      }
 
       // যদি studentsCollection-এ না থাকে, তবে admissions-এ approved স্ট্যাটাসসহ খোঁজা
       if (!student) {
         student = await admissionCollection.findOne({
-          studentId: String(studentId),
+          studentId: cleanStudentId,
+          status: { $regex: /^approved$/i },
+        });
+      }
+      if (!student && idFallbackRegex) {
+        student = await admissionCollection.findOne({
+          studentId: { $regex: idFallbackRegex },
           status: { $regex: /^approved$/i },
         });
       }
@@ -901,15 +925,22 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
+      const canonicalStudentId = String(student.studentId || cleanStudentId).trim();
       const studentClass = getStudentClass(student);
 
-      // marksCollection থেকে মার্কস নিয়ে আসা
-      const rawMarksList = await marksCollection
+      // marksCollection থেকে মার্কস নিয়ে আসা (বর্তমান শ্রেণির মার্কস অগ্রাধিকার, ক্রস-ক্লাস লিকেজ রোধ)
+      const allStudentMarksForYear = await marksCollection
         .find({
-          studentId: String(studentId),
+          studentId: canonicalStudentId,
           year: { $regex: new RegExp(`^${targetYear}`) },
         })
         .toArray();
+      const classMatchedMarks =
+        studentClass && studentClass !== "N/A"
+          ? allStudentMarksForYear.filter((m) => m.class === studentClass)
+          : allStudentMarksForYear;
+      const rawMarksList =
+        classMatchedMarks.length > 0 ? classMatchedMarks : allStudentMarksForYear;
 
       // বিষয়ভিত্তিক ডুপ্লিকেট মার্কস ডিডুপ্লিকেশন ও সিলেবাস অনুযায়ী ক্রমানুসারে সাজানো
       const syllabusMap = await getSyllabusMapForClass(studentClass);
@@ -1098,28 +1129,11 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         console.error("Error calculating student merit position:", meritErr);
       }
 
-      // Pre-computed summary for pure presentation components (zero client-side GPA/grade logic)
-      const getSubjectGradeAndPoint = (mark, isAbs) => {
-        if (isAbs) return { grade: "অনুঃ", point: 0.0 };
-        const n = parseFloat(mark) || 0;
-        if (n >= 80) return { grade: "A+", point: 5.0 };
-        if (n >= 70) return { grade: "A", point: 4.0 };
-        if (n >= 60) return { grade: "A-", point: 3.5 };
-        if (n >= 50) return { grade: "B", point: 3.0 };
-        if (n >= 40) return { grade: "C", point: 2.0 };
-        if (n >= 33) return { grade: "D", point: 1.0 };
-        return { grade: "F", point: 0.0 };
-      };
-      const getLetterFromGpa = (g, passed) => {
-        if (!passed) return "F";
-        if (g >= 5.0) return "A+";
-        if (g >= 4.0) return "A";
-        if (g >= 3.5) return "A-";
-        if (g >= 3.0) return "B";
-        if (g >= 2.0) return "C";
-        if (g >= 1.0) return "D";
-        return "F";
-      };
+      // Pre-computed summary using unified institutional 5-point grading scale (A+:80, A:70, A-:60, B:50, C:40, F:<40)
+      const getSubjectGradeAndPoint = (mark, isAbs) =>
+        getInstitutionalSubjectGrade(mark, isAbs);
+      const getLetterFromGpa = (g, passed) =>
+        getInstitutionalOverallGrade(g, passed);
 
       const rawExamKey = normalizeExamKey(currentExam);
       const examKey = rawExamKey === "modelTest" ? "term1" : rawExamKey;
@@ -1326,9 +1340,59 @@ function resultRoutes(collectionsOrApp, helpers, database) {
           return "A";
         }
 
-        const parsed = parseFloat(mark);
-        return !isNaN(parsed) ? parsed : null;
+        const str = String(mark).trim();
+        const parsed = Number(str);
+        return Number.isFinite(parsed) ? roundMark(parsed) : NaN;
       };
+
+      // ডাটাবেসে সেভ করার পূর্বে প্রতিটি শিক্ষার্থীর নম্বরের সীমা (CT: 0-20, Model Test: 0-20, Exam: 0-100, CT+Exam <= 100) যাচাই
+      const validationErrors = [];
+      for (const student of marksData) {
+        const sid = String(student.studentId || "").trim();
+        if (isModelTestInput) {
+          const rawMt =
+            student.modelTestMark !== undefined
+              ? student.modelTestMark
+              : student.ctMark;
+          const mtVal = parseMark(rawMt);
+          if (Number.isNaN(mtVal)) {
+            validationErrors.push(`আইডি ${sid}: অবৈধ মডেল টেস্ট নম্বর (${rawMt})`);
+            continue;
+          }
+          const check = validateMarkEntry({
+            modelTestVal: mtVal,
+            isModelTestInput: true,
+          });
+          if (!check.valid) {
+            validationErrors.push(`আইডি ${sid}: ${check.reason}`);
+          }
+        } else {
+          const ctVal = isCtLocked ? null : parseMark(student.ctMark);
+          const examVal = isExamLocked ? null : parseMark(student.examMark);
+          if (Number.isNaN(ctVal) || Number.isNaN(examVal)) {
+            validationErrors.push(
+              `আইডি ${sid}: অবৈধ নম্বর ইনপুট (CT: ${student.ctMark}, Exam: ${student.examMark})`,
+            );
+            continue;
+          }
+          const check = validateMarkEntry({
+            ctVal,
+            examVal,
+            isModelTestInput: false,
+          });
+          if (!check.valid) {
+            validationErrors.push(`আইডি ${sid}: ${check.reason}`);
+          }
+        }
+      }
+
+      if (validationErrors.length > 0) {
+        return res.status(400).json({
+          success: false,
+          message: validationErrors[0],
+          errors: validationErrors,
+        });
+      }
 
       const operations = marksData.map((student) => {
         const {
@@ -1478,16 +1542,8 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         syllabusMap,
       );
 
-      const getGradeInfo = (total, isAbs) => {
-        if (isAbs) return { grade: "অনুঃ", point: 0.0 };
-        if (total >= 80) return { grade: "A+", point: 5.0 };
-        if (total >= 70) return { grade: "A", point: 4.0 };
-        if (total >= 60) return { grade: "A-", point: 3.5 };
-        if (total >= 50) return { grade: "B", point: 3.0 };
-        if (total >= 40) return { grade: "C", point: 2.0 };
-        if (total >= 33) return { grade: "D", point: 1.0 };
-        return { grade: "F", point: 0.0 };
-      };
+      const getGradeInfo = (total, isAbs) =>
+        getInstitutionalSubjectGrade(total, isAbs);
 
       const rows = students.map((st) => {
         const sid = String(st.studentId);
@@ -1553,17 +1609,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
             : isAbsentAll
               ? "অনুঃ"
               : "অসম্পূর্ণ"
-          : gpa >= 5
-            ? "A+"
-            : gpa >= 4
-              ? "A"
-              : gpa >= 3.5
-                ? "A-"
-                : gpa >= 3
-                  ? "B"
-                  : gpa >= 2
-                    ? "C"
-                    : "D";
+          : getInstitutionalOverallGrade(gpa, true);
         const status = isPassed
           ? "উত্তীর্ণ"
           : hasFailed
