@@ -274,13 +274,6 @@ function resultRoutes(collectionsOrApp, helpers, database) {
       const examKey = normalizeExamKey(examType);
 
       const targetPublished = Boolean(isPublished);
-      if (isExcludedSubjectForClass(subject, studentClass)) {
-        return res.status(400).json({
-          success: false,
-          message: "চতুর্থ শ্রেণির জন্য এই বিষয়টি প্রযোজ্য নয়।",
-        });
-      }
-
       const academicYear = sanitizeYear(year, "২০২৬");
 
       const filter = {
@@ -308,20 +301,21 @@ function resultRoutes(collectionsOrApp, helpers, database) {
           updatedAt: now,
         };
       } else if (isCTTarget) {
-        // CT publish toggle: STRICTLY updates only CT publish flag; NEVER touches Semester, Model Test, or top-level isPublished
+        // CT publish toggle: STRICTLY updates only CT publish flag; NEVER touches Semester, Model Test, or rolls
+        const ctTermKey = examKey === "modelTest" ? "term1" : examKey;
         updateSet = {
-          [`${examKey}.isCTPublished`]: targetPublished,
-          [`${examKey}.ctPublishedBy`]: authUser?.email || "admin",
-          [`${examKey}.ctPublishedAt`]: targetPublished ? now : null,
+          [`${ctTermKey}.isCTPublished`]: targetPublished,
+          [`${ctTermKey}.ctPublishedBy`]: authUser?.email || "admin",
+          [`${ctTermKey}.ctPublishedAt`]: targetPublished ? now : null,
           updatedAt: now,
         };
       } else {
-        // Semester publish toggle: updates Semester publish flag; NEVER touches CT isCTPublished or Model Test isPublished
+        // Semester publish toggle: updates strictly `${termKey}.isPublished`; NEVER touches CT, Model Test, or other terms
+        const semesterTermKey = examKey === "modelTest" ? "term1" : examKey;
         updateSet = {
-          isPublished: targetPublished,
-          [`${examKey}.isPublished`]: targetPublished,
-          [`${examKey}.publishedBy`]: authUser?.email || "admin",
-          [`${examKey}.publishedAt`]: targetPublished ? now : null,
+          [`${semesterTermKey}.isPublished`]: targetPublished,
+          [`${semesterTermKey}.publishedBy`]: authUser?.email || "admin",
+          [`${semesterTermKey}.publishedAt`]: targetPublished ? now : null,
           publishedBy: authUser?.email || "admin",
           publishedAt: targetPublished ? now : null,
           updatedAt: now,
@@ -334,6 +328,14 @@ function resultRoutes(collectionsOrApp, helpers, database) {
 
       const result = await marksCollection.updateMany(filter, updateDoc);
 
+      if (!result || result.matchedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message:
+            "এই শ্রেণি ও শিক্ষাবর্ষের কোনো ফলাফল রেকর্ড পাওয়া যায়নি। অনুগ্রহ করে আগে নম্বর এন্ট্রি করুন।",
+        });
+      }
+
       // ২. শুধুমাত্র সাময়িক (Semester) ফলাফল প্রকাশ হলে শিক্ষার্থীদের রোল নম্বর মেধাভিত্তিক আপডেট করা (CT বা Model Test-এ রোল পরিবর্তন হবে না)
       let rollsUpdatedCount = 0;
       if (
@@ -343,68 +345,65 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         Array.isArray(req.body.rollUpdates) &&
         req.body.rollUpdates.length > 0
       ) {
-        const validRollUpdates = req.body.rollUpdates.filter(
-          (u) =>
-            u &&
-            u.studentId &&
-            u.roll !== undefined &&
-            u.roll !== null &&
-            u.roll !== "",
-        );
+        const validRollUpdates = req.body.rollUpdates
+          .map((u) => ({
+            studentId:
+              u && u.studentId !== undefined && u.studentId !== null
+                ? String(u.studentId).trim()
+                : "",
+            roll:
+              u && u.roll !== undefined && u.roll !== null
+                ? String(u.roll).trim()
+                : "",
+          }))
+          .filter((u) => u.studentId !== "" && u.roll !== "");
 
         if (validRollUpdates.length > 0) {
-          const studentBulkOps = validRollUpdates.map(
-            ({ studentId, roll }) => ({
+          const rollUpdateTime = new Date();
+          const buildRollOps = () =>
+            validRollUpdates.map(({ studentId, roll }) => ({
               updateOne: {
-                filter: { studentId: String(studentId) },
+                filter: { studentId },
                 update: {
                   $set: {
-                    roll: String(roll),
-                    "officeUse.rollNumber": String(roll),
-                    updatedAt: new Date(),
+                    roll,
+                    "officeUse.rollNumber": roll,
+                    updatedAt: rollUpdateTime,
                   },
                 },
               },
-            }),
-          );
+            }));
 
-          const admissionBulkOps = validRollUpdates.map(
-            ({ studentId, roll }) => ({
-              updateOne: {
-                filter: { studentId: String(studentId) },
-                update: {
-                  $set: {
-                    roll: String(roll),
-                    "officeUse.rollNumber": String(roll),
-                    updatedAt: new Date(),
-                  },
-                },
-              },
-            }),
-          );
+          const studentBulkPromise = studentsCollection
+            ? studentsCollection
+                .bulkWrite(buildRollOps(), { ordered: false })
+                .catch((err) => {
+                  console.error(
+                    "Student bulkWrite error during result publish:",
+                    err,
+                  );
+                  return { modifiedCount: 0 };
+                })
+            : Promise.resolve({ modifiedCount: 0 });
+
+          const admissionBulkPromise = admissionCollection
+            ? admissionCollection
+                .bulkWrite(buildRollOps(), { ordered: false })
+                .catch((err) => {
+                  console.error(
+                    "Admission bulkWrite error during result publish:",
+                    err,
+                  );
+                  return { modifiedCount: 0 };
+                })
+            : Promise.resolve({ modifiedCount: 0 });
 
           const [studentBulkRes] = await Promise.all([
-            studentsCollection
-              .bulkWrite(studentBulkOps, { ordered: false })
-              .catch((err) => {
-                console.error(
-                  "Student bulkWrite error during result publish:",
-                  err,
-                );
-                return { modifiedCount: 0 };
-              }),
-            admissionCollection
-              .bulkWrite(admissionBulkOps, { ordered: false })
-              .catch((err) => {
-                console.error(
-                  "Admission bulkWrite error during result publish:",
-                  err,
-                );
-                return { modifiedCount: 0 };
-              }),
+            studentBulkPromise,
+            admissionBulkPromise,
           ]);
 
-          rollsUpdatedCount = studentBulkRes.modifiedCount || 0;
+          rollsUpdatedCount = studentBulkRes?.modifiedCount || 0;
         }
       }
 
