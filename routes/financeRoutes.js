@@ -81,6 +81,427 @@ function financeRoutes(collections, authHelpers = {}) {
   const round2 = (val) =>
     Math.round(((Number(val) || 0) + Number.EPSILON) * 100) / 100;
 
+  // Soft Terminology Enforcement: never expose/store "জরিমানা", always normalize to "বিলম্ব ফি"
+  const sanitizeFeeHead = (head = "") => {
+    const clean = String(head || "").trim();
+    if (!clean) return clean;
+    return clean.replace(/জরিমানা/g, "বিলম্ব ফি");
+  };
+
+  // Convert Bengali digits (০-৯) to English digits (0-9)
+  const bnToEnDigits = (val = "") =>
+    String(val).replace(/[০-৯]/g, (d) => String("০১২৩৪৫৬৭৮৯".indexOf(d)));
+
+  // Convert English digits (0-9) to Bengali digits (০-৯)
+  const enToBnDigits = (val = "") =>
+    String(val).replace(/[0-9]/g, (d) => "০১২৩৪৫৬৭৮৯"[Number(d)] ?? d);
+
+  const BN_MONTH_NAMES = {
+    "01": "জানুয়ারি",
+    "02": "ফেব্রুয়ারি",
+    "03": "মার্চ",
+    "04": "এপ্রিল",
+    "05": "মে",
+    "06": "জুন",
+    "07": "জুলাই",
+    "08": "আগস্ট",
+    "09": "সেপ্টেম্বর",
+    "10": "অক্টোবর",
+    "11": "নভেম্বর",
+    "12": "ডিসেম্বর",
+  };
+
+  const formatMonthBn = (ym = "") => {
+    const match = String(ym).match(/^(\d{4})-(\d{2})$/);
+    if (!match) return String(ym || "");
+    const [, yr, mo] = match;
+    return `${BN_MONTH_NAMES[mo] || mo} ${enToBnDigits(yr)}`;
+  };
+
+  // Current Dhaka date string (YYYY-MM-DD)
+  const getTodayDhakaDateStr = () => {
+    const now = new Date();
+    const dhakaMs = now.getTime() + 6 * 60 * 60 * 1000;
+    return new Date(dhakaMs).toISOString().slice(0, 10);
+  };
+
+  /**
+   * Automated Late Fee (বিলম্ব ফি) Calculation Rule:
+   * - 0 months due: 0 BDT
+   * - 1 month due: day <= 15 => 0 BDT; day >= 16 => 150 BDT
+   * - 2+ months due: 200 BDT
+   */
+  const calculateLateFee = (dueMonthsCount, referenceDateStr) => {
+    const months = Math.max(0, parseInt(dueMonthsCount, 10) || 0);
+    if (months <= 0) return 0;
+    if (months >= 2) return 200;
+
+    const cleanDate =
+      typeof referenceDateStr === "string" && /^\d{4}-\d{2}-\d{2}/.test(referenceDateStr)
+        ? referenceDateStr
+        : getTodayDhakaDateStr();
+    const dayOfMonth = parseInt(cleanDate.slice(8, 10), 10) || 1;
+    return dayOfMonth <= 15 ? 0 : 150;
+  };
+
+  /**
+   * Default Institutional Fee Chart (Mirrors siteConfig.js prospectus.feeStructure).
+   * Used ONLY as fallback when no custom override exists in `finance_categories`.
+   */
+  const DEFAULT_FEE_CHART = {
+    boardingMonthly: 4000, // আবাসিক খাবার বাবদ
+    sessionFee: 5600, // সেশন (নতুন) ডিফল্ট
+    softwareFee: 30, // সফটওয়্যার চার্জ (মাসিক)
+    examFee: 500, // পরীক্ষার ফি ডিফল্ট (Category Management থেকে কাস্টমাইজযোগ্য)
+  };
+
+  const getDefaultMonthlyTuitionByClass = (className = "") => {
+    const c = String(className || "").trim().toLowerCase();
+    if (!c) return 1200;
+    if (/প্লে|play|নার্সারি|নার্সারী|nursery|কেজি|kg/.test(c)) return 800;
+    if (/প্রথম|১ম|ওয়ান|ওয়ান|one|দ্বিতীয়|দ্বিতীয়|দ্বীতিয়|২য়|২য়|টু|two/.test(c)) return 1100;
+    if (/তৃতীয়|তৃতীয়|৩য়|৩য়|থ্রি|three|চতুর্থ|৪র্থ|ফোর|four/.test(c)) return 1200;
+    if (/পঞ্চম|৫ম|ফাইভ|five/.test(c)) return 1300;
+    if (/ষষ্ঠ|৬ষ্ঠ|সিক্স|six|সপ্তম|৭ম|সেভেন|seven/.test(c)) return 1400;
+    if (/অষ্টম|৮ম|এইট|eight|নবম|৯ম|নাইন|nine|দশম|১০ম|ten|বিশেষ|প্রি-হিফজ|কায়দা|কায়দা|আমপারা|নাজেরা|নাযেরা|হিফজ|সবক|শুনানি/.test(c)) {
+      return 1500;
+    }
+    return 1200;
+  };
+
+  const extractStudentProfile = (student) => {
+    let className = "N/A";
+    let division = "";
+    let residentialType = "অনাবাসিক";
+
+    if (student.divisionAcademy?.active) {
+      className = student.divisionAcademy.class || "N/A";
+      division = student.divisionAcademy.academyType
+        ? `একাডেমিক (${student.divisionAcademy.academyType})`
+        : "একাডেমিক";
+      residentialType = student.divisionAcademy.type || "অনাবাসিক";
+    } else if (student.divisionPreHifz?.active) {
+      className = student.divisionPreHifz.class || "প্রি-হিফজ";
+      division = "প্রি-হিফজ";
+      residentialType = student.divisionPreHifz.type || "অনাবাসিক";
+    } else if (student.divisionHifz?.active) {
+      className = student.divisionHifz.class || "হিফজ";
+      division = "হিফজ";
+      residentialType = student.divisionHifz.type || "আবাসিক";
+    } else {
+      className = student.officeUse?.recommendedClass || student.previousClass || "N/A";
+      division = "সাধারণ";
+    }
+
+    const resTypeLower = String(residentialType || "").toLowerCase();
+    const isResidential =
+      (resTypeLower.includes("আবাসিক") || resTypeLower.includes("residential")) &&
+      !resTypeLower.includes("অনাবাসিক") &&
+      !resTypeLower.includes("non-residential") &&
+      !resTypeLower.includes("ডে-কেয়ার") &&
+      !resTypeLower.includes("ডে-কেয়ার");
+
+    return {
+      _id: student._id,
+      studentId: String(student.studentId || ""),
+      name: student.studentNameBangla || student.studentNameEnglish || "N/A",
+      nameEn: student.studentNameEnglish || "",
+      className,
+      roll: student.roll || "",
+      division,
+      residentialType: isResidential ? "আবাসিক" : residentialType || "অনাবাসিক",
+      isResidential,
+      sessionYear: student.sessionYear || "",
+      fatherName: student.fatherNameBangla || student.fatherNameEnglish || "",
+      fatherMobile: student.fatherMobile || student.guardianMobile || "",
+      createdAt: student.createdAt || null,
+    };
+  };
+
+  /**
+   * Strict Two-Source Fee Resolution (NEVER reads student.officeUse.monthlyFee / feeCategory):
+   * 1. Primary: `finance_categories` overrides (Category Management)
+   * 2. Fallback: Class-wise & Residential chart matching `siteConfig.js`
+   */
+  const resolveFeeRatesForStudent = (profile, dbCategories = []) => {
+    const categories = Array.isArray(dbCategories) ? dbCategories : [];
+    const normalizedClass = String(profile.className || "").trim().toLowerCase();
+
+    const findCategoryFee = (matchFn) => {
+      const found = categories.find(
+        (c) => c && Number(c.presetFee) > 0 && matchFn(String(c.name || "").toLowerCase()),
+      );
+      return found ? round2(found.presetFee) : null;
+    };
+
+    // 1. Monthly Tuition: Class-specific category -> Generic category -> siteConfig class chart
+    const classSpecificTuition = normalizedClass
+      ? findCategoryFee(
+          (n) =>
+            (n.includes("টিউশন") || n.includes("বেতন")) &&
+            n.includes(normalizedClass),
+        )
+      : null;
+    const genericTuition = findCategoryFee(
+      (n) =>
+        (n === "মাসিক টিউশন" || n === "মাসিক বেতন" || n.includes("মাসিক টিউশন")) &&
+        !n.includes("("),
+    );
+    const monthlyTuition =
+      classSpecificTuition ??
+      genericTuition ??
+      getDefaultMonthlyTuitionByClass(profile.className);
+
+    // 2. Residential / Boarding Fee: only if student is আবাসিক
+    const boardingOverride = findCategoryFee(
+      (n) => n.includes("বোর্ডিং") || n.includes("আবাসিক"),
+    );
+    const monthlyBoarding = profile.isResidential
+      ? (boardingOverride ?? DEFAULT_FEE_CHART.boardingMonthly)
+      : 0;
+
+    // 3. Session Fee (once per active session year)
+    const sessionOverride = findCategoryFee(
+      (n) => n.includes("সেশন ভর্তি ফি") || n.includes("সেশন ফি") || n === "সেশন",
+    );
+    const sessionFee = sessionOverride ?? DEFAULT_FEE_CHART.sessionFee;
+
+    // 4. Selectable On-Demand Fees (Exam Fee & Software Fee)
+    const examFeeOverride = findCategoryFee(
+      (n) => n.includes("পরীক্ষা ফি") || n.includes("পরীক্ষার ফি"),
+    );
+    const softwareFeeOverride = findCategoryFee(
+      (n) => n.includes("সফটওয়্যার") || n.includes("সফটওয়্যার"),
+    );
+
+    return {
+      monthlyTuition: round2(monthlyTuition),
+      monthlyBoarding: round2(monthlyBoarding),
+      expectedMonthlyTotal: round2(monthlyTuition + monthlyBoarding),
+      sessionFee: round2(sessionFee),
+      examFee: round2(examFeeOverride ?? DEFAULT_FEE_CHART.examFee),
+      softwareFee: round2(softwareFeeOverride ?? DEFAULT_FEE_CHART.softwareFee),
+      source: {
+        tuition:
+          classSpecificTuition !== null || genericTuition !== null
+            ? "category-management"
+            : "siteConfig-default",
+        boarding:
+          profile.isResidential && boardingOverride !== null
+            ? "category-management"
+            : "siteConfig-default",
+        session:
+          sessionOverride !== null ? "category-management" : "siteConfig-default",
+      },
+    };
+  };
+
+  const generateBillingMonths = (sessionYearRaw, createdAt, referenceDateStr) => {
+    const cleanRef =
+      typeof referenceDateStr === "string" && /^\d{4}-\d{2}-\d{2}/.test(referenceDateStr)
+        ? referenceDateStr
+        : getTodayDhakaDateStr();
+    const refYear = parseInt(cleanRef.slice(0, 4), 10);
+    const refMonth = parseInt(cleanRef.slice(5, 7), 10);
+
+    const parsedSessionYear = parseInt(
+      bnToEnDigits(sessionYearRaw || "").match(/\d{4}/)?.[0] || "",
+      10,
+    );
+    const activeYear = parsedSessionYear || refYear;
+
+    let startMonth = 1;
+    if (createdAt) {
+      const createdDate = new Date(createdAt);
+      if (!Number.isNaN(createdDate.getTime()) && createdDate.getFullYear() === activeYear) {
+        startMonth = Math.max(1, Math.min(12, createdDate.getMonth() + 1));
+      }
+    }
+
+    let endMonth = 12;
+    if (activeYear === refYear) {
+      endMonth = refMonth;
+    } else if (activeYear > refYear) {
+      endMonth = 0; // Future session hasn't started billing yet
+    }
+
+    const months = [];
+    for (let m = startMonth; m <= endMonth; m++) {
+      months.push(`${activeYear}-${String(m).padStart(2, "0")}`);
+    }
+    return { activeYear: String(activeYear), months };
+  };
+
+  const buildStudentLedger = (student, incomes = [], dbCategories = [], referenceDateStr) => {
+    const cleanDate =
+      typeof referenceDateStr === "string" && /^\d{4}-\d{2}-\d{2}/.test(referenceDateStr)
+        ? referenceDateStr
+        : getTodayDhakaDateStr();
+    const profile = extractStudentProfile(student);
+    const rates = resolveFeeRatesForStudent(profile, dbCategories);
+    const { activeYear, months: billingMonths } = generateBillingMonths(
+      profile.sessionYear,
+      profile.createdAt,
+      cleanDate,
+    );
+
+    const validIncomes = (Array.isArray(incomes) ? incomes : []).filter(
+      (tx) => tx && tx.status !== "rejected",
+    );
+
+    const monthlyPaidMap = {};
+    let sessionFeePaid = 0;
+    let totalPaid = 0;
+
+    const isMonthlyHead = (h) =>
+      /টিউশন|বেতন|মাসিক|বোর্ডিং|আবাসিক|ডে-কেয়ার|ডে-কেয়ার|tuition|monthly|boarding/i.test(
+        String(h || ""),
+      );
+    const isSessionHead = (h) => /সেশন|session/i.test(String(h || ""));
+
+    for (const tx of validIncomes) {
+      const txTotal = round2(parseFloat(tx.totalIncome) || 0);
+      totalPaid = round2(totalPaid + txTotal);
+
+      const txMonth = String(tx.month || (tx.date ? String(tx.date).slice(0, 7) : "")).trim();
+      const txYear = txMonth.slice(0, 4);
+      const items = Array.isArray(tx.items) ? tx.items : [];
+
+      let txMonthlySum = 0;
+      for (const item of items) {
+        const amt = round2(parseFloat(item?.amount) || 0);
+        const head = sanitizeFeeHead(item?.head || "");
+        if (isSessionHead(head) && (!txYear || txYear === activeYear)) {
+          sessionFeePaid = round2(sessionFeePaid + amt);
+        } else if (isMonthlyHead(head)) {
+          txMonthlySum = round2(txMonthlySum + amt);
+        }
+      }
+
+      if (txMonthlySum > 0) {
+        const coveredMonths =
+          Array.isArray(tx.paidMonths) && tx.paidMonths.length > 0
+            ? tx.paidMonths.filter((m) => /^\d{4}-\d{2}$/.test(String(m)))
+            : /^\d{4}-\d{2}$/.test(txMonth)
+              ? [txMonth]
+              : [];
+
+        if (coveredMonths.length === 1) {
+          const mKey = coveredMonths[0];
+          monthlyPaidMap[mKey] = round2((monthlyPaidMap[mKey] || 0) + txMonthlySum);
+        } else if (coveredMonths.length > 1) {
+          // Distribute multi-month payment sequentially across covered months
+          let remaining = txMonthlySum;
+          for (let i = 0; i < coveredMonths.length; i++) {
+            const mKey = coveredMonths[i];
+            const share =
+              i === coveredMonths.length - 1
+                ? remaining
+                : Math.min(remaining, rates.expectedMonthlyTotal);
+            monthlyPaidMap[mKey] = round2((monthlyPaidMap[mKey] || 0) + share);
+            remaining = round2(Math.max(0, remaining - share));
+          }
+        }
+      }
+    }
+
+    const unpaidMonths = [];
+    let totalExpectedMonthly = 0;
+    let monthlyDueTotal = 0;
+
+    for (const ym of billingMonths) {
+      const expected = rates.expectedMonthlyTotal;
+      const paid = round2(monthlyPaidMap[ym] || 0);
+      const due = round2(Math.max(0, expected - paid));
+      totalExpectedMonthly = round2(totalExpectedMonthly + expected);
+      if (due > 0) {
+        monthlyDueTotal = round2(monthlyDueTotal + due);
+        unpaidMonths.push({
+          month: ym,
+          labelBn: formatMonthBn(ym),
+          tuitionFee: rates.monthlyTuition,
+          boardingFee: rates.monthlyBoarding,
+          expectedAmount: expected,
+          paidAmount: paid,
+          dueAmount: due,
+        });
+      }
+    }
+
+    const sessionFeeDue = round2(Math.max(0, rates.sessionFee - sessionFeePaid));
+    const totalExpected = round2(totalExpectedMonthly + rates.sessionFee);
+    const currentDue = round2(monthlyDueTotal + sessionFeeDue);
+    const dueMonthsCount = unpaidMonths.length;
+    const lateFee = calculateLateFee(dueMonthsCount, cleanDate);
+    const netPayable = round2(currentDue + lateFee);
+
+    const recentPayments = validIncomes
+      .slice()
+      .sort((a, b) => {
+        const da = String(a.date || "");
+        const db = String(b.date || "");
+        if (db !== da) return db.localeCompare(da);
+        return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
+      })
+      .slice(0, 12)
+      .map((tx) => ({
+        _id: tx._id,
+        receiptNo: tx.receiptNo || "N/A",
+        date: tx.date || "",
+        month: tx.month || "",
+        monthLabelBn: formatMonthBn(tx.month || ""),
+        paidMonths: Array.isArray(tx.paidMonths) ? tx.paidMonths : [],
+        items: (Array.isArray(tx.items) ? tx.items : []).map((it) => ({
+          head: sanitizeFeeHead(it.head || ""),
+          amount: round2(parseFloat(it.amount) || 0),
+        })),
+        purpose: (Array.isArray(tx.items) ? tx.items : [])
+          .map((it) => sanitizeFeeHead(it.head || ""))
+          .filter(Boolean)
+          .join(", "),
+        totalIncome: round2(parseFloat(tx.totalIncome) || 0),
+        discount: round2(parseFloat(tx.discount) || 0),
+        lateFee: round2(parseFloat(tx.lateFee) || 0),
+        paymentMethod: tx.paymentMethod || "Cash",
+        status: tx.status || "approved",
+      }));
+
+    return {
+      student: profile,
+      referenceDate: cleanDate,
+      activeSessionYear: activeYear,
+      rates,
+      summary: {
+        totalExpected,
+        totalPaid,
+        monthlyDueTotal,
+        sessionFeeExpected: rates.sessionFee,
+        sessionFeePaid,
+        sessionFeeDue,
+        currentDue,
+        dueMonthsCount,
+        lateFee,
+        netPayable,
+      },
+      unpaidMonths,
+      selectableFees: [
+        {
+          key: "examFee",
+          head: "পরীক্ষা ফি",
+          label: "পরীক্ষার ফি",
+          amount: rates.examFee,
+        },
+        {
+          key: "softwareFee",
+          head: "সফটওয়্যার চার্জ",
+          label: "সফটওয়্যার ফি",
+          amount: rates.softwareFee,
+        },
+      ],
+      recentPayments,
+    };
+  };
+
   // খাত বা অ্যাকাউন্ট নম্বর থেকে ফান্ড অ্যাট্রিবিউশন নির্ধারণ হেল্পার
   const resolveFundAttribution = (explicitAccountNumber, items = []) => {
     const cleanAcc = explicitAccountNumber
@@ -392,6 +813,8 @@ function financeRoutes(collections, authHelpers = {}) {
         studentName,
         className,
         discount,
+        lateFee,
+        paidMonths,
         date,
         month,
         items,
@@ -406,11 +829,17 @@ function financeRoutes(collections, authHelpers = {}) {
         });
       }
 
+      const sanitizedItems = items.map((item) => ({
+        ...item,
+        head: sanitizeFeeHead(item.head),
+      }));
+
       // মোট আয় হিসাব (২ দশমিক স্থান পর্যন্ত রাউন্ডিং)
       const itemsTotal = round2(
-        items.reduce((sum, item) => sum + (parseFloat(item.amount) || 0), 0),
+        sanitizedItems.reduce((sum, item) => sum + (parseFloat(item.amount) || 0), 0),
       );
       const parsedDiscount = round2(parseFloat(discount) || 0);
+      const parsedLateFee = round2(parseFloat(lateFee) || 0);
       const totalIncome = round2(itemsTotal - parsedDiscount);
       let finalReceiptNo = receiptNo ? String(receiptNo).trim() : "";
       if (
@@ -422,7 +851,7 @@ function financeRoutes(collections, authHelpers = {}) {
         finalReceiptNo = await getNextFinanceId("income", date);
       }
 
-      const fundAttribution = resolveFundAttribution(accountNumber, items);
+      const fundAttribution = resolveFundAttribution(accountNumber, sanitizedItems);
 
       const newIncome = {
         receiptNo: finalReceiptNo,
@@ -434,16 +863,20 @@ function financeRoutes(collections, authHelpers = {}) {
         studentName: studentName || "",
         className: className || "",
         discount: parsedDiscount,
+        lateFee: parsedLateFee,
+        ...(Array.isArray(paidMonths) && paidMonths.length > 0
+          ? { paidMonths: paidMonths.map((m) => String(m).trim()).filter(Boolean) }
+          : {}),
         date,
         month, // format: YYYY-MM
-        items: items.map((item) => ({
+        items: sanitizedItems.map((item) => ({
           head: item.head,
           amount: round2(parseFloat(item.amount) || 0),
           accountNumber: item.accountNumber || fundAttribution.accountNumber,
         })),
         totalIncome,
         paymentMethod: paymentMethod || "Cash",
-        description: description || "",
+        description: sanitizeFeeHead(description || ""),
         status: "approved",
         createdAt: new Date(),
       };
@@ -1066,7 +1499,7 @@ function financeRoutes(collections, authHelpers = {}) {
           funds: allFunds,
           fundBreakdown,
           incomeBreakdown: incomeCategoryBreakdown.map((item) => ({
-            head: item._id,
+            head: sanitizeFeeHead(item._id),
             amount: round2(item.total),
           })),
           expenseBreakdown: expenseCategoryBreakdown.map((item) => ({
@@ -1150,11 +1583,19 @@ function financeRoutes(collections, authHelpers = {}) {
       };
 
       const attachFallbackFundInfo = (tx, txType) => {
-        if (tx.accountNumber && tx.fundName) {
-          return { ...tx, type: txType };
+        const sanitizedItems = Array.isArray(tx.items)
+          ? tx.items.map((it) => ({ ...it, head: sanitizeFeeHead(it.head) }))
+          : [];
+        const baseTx = {
+          ...tx,
+          items: sanitizedItems,
+          description: sanitizeFeeHead(tx.description || ""),
+        };
+        if (baseTx.accountNumber && baseTx.fundName) {
+          return { ...baseTx, type: txType };
         }
-        const resolved = resolveFundAttribution(tx.accountNumber, tx.items);
-        return { ...tx, ...resolved, type: txType };
+        const resolved = resolveFundAttribution(baseTx.accountNumber, sanitizedItems);
+        return { ...baseTx, ...resolved, type: txType };
       };
 
       let transactions = [];
@@ -1371,6 +1812,8 @@ function financeRoutes(collections, authHelpers = {}) {
         studentName,
         className,
         discount,
+        lateFee,
+        paidMonths,
         date,
         month,
         items,
@@ -1385,13 +1828,19 @@ function financeRoutes(collections, authHelpers = {}) {
         });
       }
 
+      const sanitizedItems = items.map((item) => ({
+        ...item,
+        head: sanitizeFeeHead(item.head),
+      }));
+
       // মোট আয় হিসাব (২ দশমিক স্থান পর্যন্ত রাউন্ডিং)
       const itemsTotal = round2(
-        items.reduce((sum, item) => sum + (parseFloat(item.amount) || 0), 0),
+        sanitizedItems.reduce((sum, item) => sum + (parseFloat(item.amount) || 0), 0),
       );
       const parsedDiscount = round2(parseFloat(discount) || 0);
+      const parsedLateFee = round2(parseFloat(lateFee) || 0);
       const totalIncome = round2(itemsTotal - parsedDiscount);
-      const fundAttribution = resolveFundAttribution(accountNumber, items);
+      const fundAttribution = resolveFundAttribution(accountNumber, sanitizedItems);
 
       const updateDoc = {
         $set: {
@@ -1404,16 +1853,20 @@ function financeRoutes(collections, authHelpers = {}) {
           studentName,
           className,
           discount: parsedDiscount,
+          lateFee: parsedLateFee,
+          ...(Array.isArray(paidMonths)
+            ? { paidMonths: paidMonths.map((m) => String(m).trim()).filter(Boolean) }
+            : {}),
           date,
           month,
-          items: items.map((item) => ({
+          items: sanitizedItems.map((item) => ({
             head: item.head,
             amount: round2(parseFloat(item.amount) || 0),
             accountNumber: item.accountNumber || fundAttribution.accountNumber,
           })),
           totalIncome,
           paymentMethod: paymentMethod || "Cash",
-          description: description || "",
+          description: sanitizeFeeHead(description || ""),
           updatedAt: new Date(),
         },
       };
@@ -1563,7 +2016,7 @@ function financeRoutes(collections, authHelpers = {}) {
       }
 
       const newCategory = {
-        name,
+        name: sanitizeFeeHead(name),
         presetFee: parseFloat(presetFee) || 0,
         createdAt: new Date(),
       };
@@ -1591,7 +2044,11 @@ function financeRoutes(collections, authHelpers = {}) {
   router.get("/api/finance/categories", async (req, res) => {
     try {
       const categories = await financeCategoriesCollection.find({}).toArray();
-      res.json({ success: true, data: categories });
+      const sanitized = categories.map((cat) => ({
+        ...cat,
+        name: sanitizeFeeHead(cat.name),
+      }));
+      res.json({ success: true, data: sanitized });
     } catch (error) {
       console.error("Category fetch error:", error);
       res.status(500).json({
@@ -1634,14 +2091,234 @@ function financeRoutes(collections, authHelpers = {}) {
   });
 
   /**
-   * ৬. স্টুডেন্ট আইডি দিয়ে খোঁজ করার API
+   * ৬.১. শিক্ষার্থী ডুয়াল সার্চ API (আইডি, বাংলা/ইংরেজি নাম, অথবা রোল দ্বারা)
+   * Endpoint: GET /api/finance/students/search?q=<query>&class=<optional>&limit=15
+   */
+  router.get("/api/finance/students/search", async (req, res) => {
+    try {
+      const rawQ = String(req.query.q || "").trim();
+      const classFilter = String(req.query.class || "").trim();
+      const limitNum = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 15));
+
+      const andClauses = [{ activity: { $nin: ["permanent_inactive", "temporary_inactive"] } }];
+
+      if (classFilter && classFilter !== "all") {
+        andClauses.push({
+          $or: [
+            { "divisionAcademy.active": true, "divisionAcademy.class": classFilter },
+            { "divisionPreHifz.active": true, "divisionPreHifz.class": classFilter },
+            { "divisionHifz.active": true, "divisionHifz.class": classFilter },
+            { "officeUse.recommendedClass": classFilter },
+          ],
+        });
+      }
+
+      if (rawQ) {
+        const enQ = bnToEnDigits(rawQ);
+        const escapedRaw = rawQ.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const escapedEn = enQ.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const orClauses = [
+          { studentId: { $regex: escapedRaw, $options: "i" } },
+          { studentNameBangla: { $regex: escapedRaw, $options: "i" } },
+          { studentNameEnglish: { $regex: escapedRaw, $options: "i" } },
+          { roll: { $regex: escapedRaw, $options: "i" } },
+          { fatherMobile: { $regex: escapedRaw, $options: "i" } },
+        ];
+        if (escapedEn !== escapedRaw) {
+          orClauses.push(
+            { studentId: { $regex: escapedEn, $options: "i" } },
+            { roll: { $regex: escapedEn, $options: "i" } },
+          );
+        }
+        andClauses.push({ $or: orClauses });
+      }
+
+      const students = await studentsCollection
+        .find({ $and: andClauses })
+        .sort({ studentId: 1 })
+        .limit(limitNum)
+        .toArray();
+
+      res.json({
+        success: true,
+        data: students.map((s) => extractStudentProfile(s)),
+      });
+    } catch (error) {
+      console.error("Student search error:", error);
+      res.status(500).json({
+        success: false,
+        message: "শিক্ষার্থী খুঁজতে সার্ভার ত্রুটি হয়েছে।",
+      });
+    }
+  });
+
+  /**
+   * ৬.২. শিক্ষার্থীর সম্পূর্ণ আর্থিক লেজার, বকেয়া ও পেমেন্ট হিস্টোরি API
+   * Endpoint: GET /api/finance/students/:studentId/ledger?date=YYYY-MM-DD
+   */
+  router.get("/api/finance/students/:studentId/ledger", async (req, res) => {
+    try {
+      const cleanId = bnToEnDigits(String(req.params.studentId || "").trim());
+      const referenceDate = String(req.query.date || "").trim() || getTodayDhakaDateStr();
+
+      const student = await studentsCollection.findOne({
+        $or: [
+          { studentId: cleanId },
+          { studentId: String(req.params.studentId || "").trim() },
+        ],
+      });
+
+      if (!student) {
+        return res
+          .status(404)
+          .json({ success: false, message: "শিক্ষার্থী পাওয়া যায়নি।" });
+      }
+
+      const studentIdStr = String(student.studentId || cleanId);
+      const escapedId = studentIdStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+      const [incomes, dbCategories] = await Promise.all([
+        financeIncomesCollection
+          .find({
+            $or: [
+              { studentId: studentIdStr },
+              { payerName: { $regex: `/\\s*${escapedId}$`, $options: "i" } },
+            ],
+          })
+          .sort({ date: -1, createdAt: -1 })
+          .toArray(),
+        financeCategoriesCollection.find({}).toArray(),
+      ]);
+
+      const ledger = buildStudentLedger(student, incomes, dbCategories, referenceDate);
+      res.json({ success: true, data: ledger });
+    } catch (error) {
+      console.error("Student ledger error:", error);
+      res.status(500).json({
+        success: false,
+        message: "শিক্ষার্থীর বকেয়া ও লেনদেন ইতিহাস আনতে সমস্যা হয়েছে।",
+      });
+    }
+  });
+
+  /**
+   * ৬.৩. শ্রেণি ও অনুসন্ধান ভিত্তিক বকেয়া শিক্ষার্থীদের তালিকা API (Due Voucher Tab)
+   * Endpoint: GET /api/finance/dues?class=<optional>&search=<optional>&date=YYYY-MM-DD&onlyWithDue=true
+   */
+  router.get("/api/finance/dues", async (req, res) => {
+    try {
+      const classFilter = String(req.query.class || "").trim();
+      const rawSearch = String(req.query.search || "").trim();
+      const referenceDate = String(req.query.date || "").trim() || getTodayDhakaDateStr();
+      const onlyWithDue = req.query.onlyWithDue !== "false";
+
+      const andClauses = [{ activity: { $nin: ["permanent_inactive", "temporary_inactive"] } }];
+
+      if (classFilter && classFilter !== "all") {
+        andClauses.push({
+          $or: [
+            { "divisionAcademy.active": true, "divisionAcademy.class": classFilter },
+            { "divisionPreHifz.active": true, "divisionPreHifz.class": classFilter },
+            { "divisionHifz.active": true, "divisionHifz.class": classFilter },
+            { "officeUse.recommendedClass": classFilter },
+          ],
+        });
+      }
+
+      if (rawSearch) {
+        const enQ = bnToEnDigits(rawSearch);
+        const escapedRaw = rawSearch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const escapedEn = enQ.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const orClauses = [
+          { studentId: { $regex: escapedRaw, $options: "i" } },
+          { studentNameBangla: { $regex: escapedRaw, $options: "i" } },
+          { studentNameEnglish: { $regex: escapedRaw, $options: "i" } },
+          { roll: { $regex: escapedRaw, $options: "i" } },
+        ];
+        if (escapedEn !== escapedRaw) {
+          orClauses.push(
+            { studentId: { $regex: escapedEn, $options: "i" } },
+            { roll: { $regex: escapedEn, $options: "i" } },
+          );
+        }
+        andClauses.push({ $or: orClauses });
+      }
+
+      const [students, dbCategories] = await Promise.all([
+        studentsCollection
+          .find({ $and: andClauses })
+          .sort({ studentId: 1 })
+          .limit(200)
+          .toArray(),
+        financeCategoriesCollection.find({}).toArray(),
+      ]);
+
+      const studentIds = students
+        .map((s) => String(s.studentId || "").trim())
+        .filter(Boolean);
+
+      const allStudentIncomes =
+        studentIds.length > 0
+          ? await financeIncomesCollection
+              .find({
+                $or: [
+                  { studentId: { $in: studentIds } },
+                  { payerType: "student" },
+                  { payerType: "parent" },
+                ],
+                status: { $ne: "rejected" },
+              })
+              .toArray()
+          : [];
+
+      const incomesByStudentId = new Map();
+      for (const tx of allStudentIncomes) {
+        let sid = String(tx.studentId || "").trim();
+        if (!sid && tx.payerName && tx.payerName.includes(" / ")) {
+          sid = String(tx.payerName.split(" / ").pop() || "").trim();
+        }
+        if (!sid) continue;
+        if (!incomesByStudentId.has(sid)) {
+          incomesByStudentId.set(sid, []);
+        }
+        incomesByStudentId.get(sid).push(tx);
+      }
+
+      const ledgers = students
+        .map((s) => {
+          const sid = String(s.studentId || "").trim();
+          const studentIncomes = incomesByStudentId.get(sid) || [];
+          return buildStudentLedger(s, studentIncomes, dbCategories, referenceDate);
+        })
+        .filter((l) => (onlyWithDue ? l.summary.currentDue > 0 : true));
+
+      res.json({
+        success: true,
+        referenceDate,
+        total: ledgers.length,
+        data: ledgers,
+      });
+    } catch (error) {
+      console.error("Finance dues list error:", error);
+      res.status(500).json({
+        success: false,
+        message: "বকেয়া তালিকা লোড করতে সমস্যা হয়েছে।",
+      });
+    }
+  });
+
+  /**
+   * ৬. স্টুডেন্ট আইডি দিয়ে খোঁজ করার API (Backwards Compatible)
    * Endpoint: GET /api/finance/students/:studentId
    */
   router.get("/api/finance/students/:studentId", async (req, res) => {
     try {
-      const { studentId } = req.params;
+      const cleanId = bnToEnDigits(String(req.params.studentId || "").trim());
       const student = await studentsCollection.findOne({
-        studentId: String(studentId),
+        $or: [
+          { studentId: cleanId },
+          { studentId: String(req.params.studentId || "").trim() },
+        ],
       });
       if (!student) {
         return res
@@ -1649,20 +2326,8 @@ function financeRoutes(collections, authHelpers = {}) {
           .json({ success: false, message: "শিক্ষার্থী পাওয়া যায়নি।" });
       }
 
-      let className = "N/A";
-      if (student.divisionPreHifz?.active) {
-        className = student.divisionPreHifz.class || "N/A";
-      } else if (student.divisionHifz?.active) {
-        className = student.divisionHifz.class || "N/A";
-      } else if (student.divisionAcademy?.active) {
-        className = student.divisionAcademy.class || "N/A";
-      } else {
-        className = student.officeUse?.recommendedClass || "N/A";
-      }
-
-      const name =
-        student.studentNameBangla || student.studentNameEnglish || "N/A";
-      res.json({ success: true, data: { name, className } });
+      const profile = extractStudentProfile(student);
+      res.json({ success: true, data: profile });
     } catch (error) {
       console.error("Student fetch error:", error);
       res
