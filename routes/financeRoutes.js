@@ -21,7 +21,7 @@ const {
   formatDhakaTimeCompact,
 } = require("../utils/teacherAttendanceService");
 
-function financeRoutes(collections, authHelpers = {}) {
+function financeRoutes(collections, authHelpers = {}, database = null) {
   const router = express.Router();
   const { getAuthUser, isAdminUser } = authHelpers;
   const resolveAuthUser = getAuthUser || (async () => null);
@@ -50,6 +50,7 @@ function financeRoutes(collections, authHelpers = {}) {
     financeExpensesCollection,
     financeAdvancesCollection,
     financeCategoriesCollection,
+    financeDueVouchersCollection: injectedDueVouchersCollection,
     studentsCollection,
     teachersCollection,
     usersCollection,
@@ -57,6 +58,10 @@ function financeRoutes(collections, authHelpers = {}) {
     teacherLeavesCollection,
     offDaysCollection,
   } = collections;
+
+  const financeDueVouchersCollection =
+    injectedDueVouchersCollection ||
+    (database ? database.collection("finance_due_vouchers") : null);
 
   // প্রাথমিক ফান্ড ও প্রারম্ভিক ব্যালেন্স কনফিগারেশন (কার্যকরী তারিখ: ২০২৬-১০-০১)
   const orgNameEn = institutionConfig.name.en;
@@ -375,7 +380,13 @@ function financeRoutes(collections, authHelpers = {}) {
     return { activeYear: String(activeYear), months };
   };
 
-  const buildStudentLedger = (student, incomes = [], dbCategories = [], referenceDateStr) => {
+  const buildStudentLedger = (
+    student,
+    incomes = [],
+    dbCategories = [],
+    referenceDateStr,
+    dueVouchers = [],
+  ) => {
     const cleanDate =
       typeof referenceDateStr === "string" && /^\d{4}-\d{2}-\d{2}/.test(referenceDateStr)
         ? referenceDateStr
@@ -391,6 +402,41 @@ function financeRoutes(collections, authHelpers = {}) {
     const validIncomes = (Array.isArray(incomes) ? incomes : []).filter(
       (tx) => tx && tx.status !== "rejected",
     );
+
+    const validDueVouchers = (Array.isArray(dueVouchers) ? dueVouchers : [])
+      .filter((dv) => dv && (dv.status === "unpaid" || dv.status === "collected"))
+      .slice()
+      .sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0));
+
+    // Apply persisted per-month & session fee overrides chronologically (oldest -> newest)
+    const effectiveMonthExpectedMap = {};
+    let effectiveSessionExpected = null;
+    for (const dv of validDueVouchers) {
+      if (dv.monthOverrides && typeof dv.monthOverrides === "object") {
+        for (const [ym, overrideObj] of Object.entries(dv.monthOverrides)) {
+          if (!/^\d{4}-\d{2}$/.test(ym) || !overrideObj) continue;
+          const eff = round2(parseFloat(overrideObj.effectiveExpected));
+          if (!Number.isNaN(eff) && eff >= 0) {
+            effectiveMonthExpectedMap[ym] = eff;
+          }
+        }
+      }
+      if (dv.sessionFeeOverride && typeof dv.sessionFeeOverride === "object") {
+        const overrideYear = String(dv.sessionFeeOverride.sessionYear || "").trim();
+        if (!overrideYear || overrideYear === activeYear) {
+          const effSession = round2(parseFloat(dv.sessionFeeOverride.effectiveExpected));
+          if (!Number.isNaN(effSession) && effSession >= 0) {
+            effectiveSessionExpected = effSession;
+          }
+        }
+      }
+    }
+
+    const activeDueVoucher =
+      validDueVouchers
+        .filter((dv) => dv.status === "unpaid")
+        .sort((a, b) => new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0))[0] ||
+      null;
 
     const monthlyPaidMap = {};
     let sessionFeePaid = 0;
@@ -437,10 +483,14 @@ function financeRoutes(collections, authHelpers = {}) {
           let remaining = txMonthlySum;
           for (let i = 0; i < coveredMonths.length; i++) {
             const mKey = coveredMonths[i];
+            const monthCap =
+              effectiveMonthExpectedMap[mKey] !== undefined
+                ? effectiveMonthExpectedMap[mKey]
+                : rates.expectedMonthlyTotal;
             const share =
               i === coveredMonths.length - 1
                 ? remaining
-                : Math.min(remaining, rates.expectedMonthlyTotal);
+                : Math.min(remaining, monthCap);
             monthlyPaidMap[mKey] = round2((monthlyPaidMap[mKey] || 0) + share);
             remaining = round2(Math.max(0, remaining - share));
           }
@@ -453,7 +503,11 @@ function financeRoutes(collections, authHelpers = {}) {
     let monthlyDueTotal = 0;
 
     for (const ym of billingMonths) {
-      const expected = rates.expectedMonthlyTotal;
+      const defaultExpected = rates.expectedMonthlyTotal;
+      const expected =
+        effectiveMonthExpectedMap[ym] !== undefined
+          ? effectiveMonthExpectedMap[ym]
+          : defaultExpected;
       const paid = round2(monthlyPaidMap[ym] || 0);
       const due = round2(Math.max(0, expected - paid));
       totalExpectedMonthly = round2(totalExpectedMonthly + expected);
@@ -464,19 +518,47 @@ function financeRoutes(collections, authHelpers = {}) {
           labelBn: formatMonthBn(ym),
           tuitionFee: rates.monthlyTuition,
           boardingFee: rates.monthlyBoarding,
+          defaultExpectedAmount: defaultExpected,
           expectedAmount: expected,
           paidAmount: paid,
           dueAmount: due,
+          defaultDueAmount: round2(Math.max(0, defaultExpected - paid)),
+          isOverridden:
+            effectiveMonthExpectedMap[ym] !== undefined &&
+            expected !== defaultExpected,
         });
       }
     }
 
-    const sessionFeeDue = round2(Math.max(0, rates.sessionFee - sessionFeePaid));
-    const totalExpected = round2(totalExpectedMonthly + rates.sessionFee);
-    const currentDue = round2(monthlyDueTotal + sessionFeeDue);
+    const resolvedSessionExpected =
+      effectiveSessionExpected !== null ? effectiveSessionExpected : rates.sessionFee;
+    const sessionFeeDue = round2(Math.max(0, resolvedSessionExpected - sessionFeePaid));
+    const defaultSessionFeeDue = round2(Math.max(0, rates.sessionFee - sessionFeePaid));
+    const totalExpected = round2(totalExpectedMonthly + resolvedSessionExpected);
+    const extraDueTotal = activeDueVoucher
+      ? round2(
+          (Array.isArray(activeDueVoucher.items) ? activeDueVoucher.items : [])
+            .filter((it) => it.category === "optional" || it.category === "custom")
+            .reduce((sum, it) => sum + Math.max(0, parseFloat(it.amount) || 0), 0),
+        )
+      : 0;
+    const currentDue = round2(monthlyDueTotal + sessionFeeDue + extraDueTotal);
     const dueMonthsCount = unpaidMonths.length;
-    const lateFee = calculateLateFee(dueMonthsCount, cleanDate);
-    const netPayable = round2(currentDue + lateFee);
+    const autoLateFee = calculateLateFee(dueMonthsCount, cleanDate);
+    const lateFee =
+      activeDueVoucher && activeDueVoucher.lateFee !== undefined
+        ? round2(Math.max(0, parseFloat(activeDueVoucher.lateFee) || 0))
+        : autoLateFee;
+    const grossAmount = round2(currentDue + lateFee);
+    const discountAmount = activeDueVoucher
+      ? round2(
+          Math.min(
+            grossAmount,
+            Math.max(0, parseFloat(activeDueVoucher.discountAmount) || 0),
+          ),
+        )
+      : 0;
+    const netPayable = round2(Math.max(0, grossAmount - discountAmount));
 
     const recentPayments = validIncomes
       .slice()
@@ -514,16 +596,23 @@ function financeRoutes(collections, authHelpers = {}) {
       referenceDate: cleanDate,
       activeSessionYear: activeYear,
       rates,
+      activeDueVoucher,
       summary: {
         totalExpected,
         totalPaid,
         monthlyDueTotal,
-        sessionFeeExpected: rates.sessionFee,
+        sessionFeeExpected: resolvedSessionExpected,
+        defaultSessionFeeExpected: rates.sessionFee,
         sessionFeePaid,
         sessionFeeDue,
+        defaultSessionFeeDue,
+        extraDueTotal,
         currentDue,
         dueMonthsCount,
         lateFee,
+        autoLateFee,
+        grossAmount,
+        discountAmount,
         netPayable,
       },
       unpaidMonths,
@@ -1124,6 +1213,8 @@ function financeRoutes(collections, authHelpers = {}) {
         discount,
         lateFee,
         paidMonths,
+        dueVoucherId,
+        dueVoucherNo,
         date,
         month,
         items,
@@ -1176,6 +1267,8 @@ function financeRoutes(collections, authHelpers = {}) {
         ...(Array.isArray(paidMonths) && paidMonths.length > 0
           ? { paidMonths: paidMonths.map((m) => String(m).trim()).filter(Boolean) }
           : {}),
+        ...(dueVoucherId ? { dueVoucherId: String(dueVoucherId).trim() } : {}),
+        ...(dueVoucherNo ? { dueVoucherNo: String(dueVoucherNo).trim() } : {}),
         date,
         month, // format: YYYY-MM
         items: sanitizedItems.map((item) => ({
@@ -1191,6 +1284,23 @@ function financeRoutes(collections, authHelpers = {}) {
       };
 
       const result = await financeIncomesCollection.insertOne(newIncome);
+
+      // Mark linked Due Voucher as collected so discounts/overrides are never double-counted
+      if (financeDueVouchersCollection && dueVoucherId && ObjectId.isValid(String(dueVoucherId))) {
+        await financeDueVouchersCollection.updateOne(
+          { _id: new ObjectId(String(dueVoucherId)), status: "unpaid" },
+          {
+            $set: {
+              status: "collected",
+              linkedIncomeId: String(result.insertedId),
+              linkedReceiptNo: finalReceiptNo,
+              collectedAt: new Date(),
+              updatedAt: new Date(),
+            },
+          },
+        );
+      }
+
       res.status(201).json({
         success: true,
         message: "আয়ের তথ্য সফলভাবে সংরক্ষণ করা হয়েছে!",
@@ -2212,10 +2322,7 @@ function financeRoutes(collections, authHelpers = {}) {
           ? financeIncomesCollection
           : financeExpensesCollection;
 
-      const existingDoc =
-        type === "expense"
-          ? await collection.findOne({ _id: new ObjectId(id) })
-          : null;
+      const existingDoc = await collection.findOne({ _id: new ObjectId(id) });
 
       const result = await collection.deleteOne({ _id: new ObjectId(id) });
 
@@ -2227,6 +2334,29 @@ function financeRoutes(collections, authHelpers = {}) {
 
       if (type === "expense" && existingDoc?.advanceId) {
         await recalculateAdvanceTotals(existingDoc.advanceId);
+      }
+
+      if (
+        type === "income" &&
+        financeDueVouchersCollection &&
+        existingDoc?.dueVoucherId &&
+        ObjectId.isValid(String(existingDoc.dueVoucherId))
+      ) {
+        await financeDueVouchersCollection.updateOne(
+          {
+            _id: new ObjectId(String(existingDoc.dueVoucherId)),
+            linkedIncomeId: String(existingDoc._id),
+          },
+          {
+            $set: {
+              status: "unpaid",
+              linkedIncomeId: null,
+              linkedReceiptNo: "",
+              collectedAt: null,
+              updatedAt: new Date(),
+            },
+          },
+        );
       }
 
       res.json({
@@ -2286,6 +2416,8 @@ function financeRoutes(collections, authHelpers = {}) {
         discount,
         lateFee,
         paidMonths,
+        dueVoucherId,
+        dueVoucherNo,
         date,
         month,
         items,
@@ -2712,7 +2844,7 @@ function financeRoutes(collections, authHelpers = {}) {
       const studentIdStr = String(student.studentId || cleanId);
       const escapedId = studentIdStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-      const [incomes, dbCategories] = await Promise.all([
+      const [incomes, dbCategories, studentDueVouchers] = await Promise.all([
         financeIncomesCollection
           .find({
             $or: [
@@ -2723,9 +2855,24 @@ function financeRoutes(collections, authHelpers = {}) {
           .sort({ date: -1, createdAt: -1 })
           .toArray(),
         financeCategoriesCollection.find({}).toArray(),
+        financeDueVouchersCollection
+          ? financeDueVouchersCollection
+              .find({
+                studentId: studentIdStr,
+                status: { $in: ["unpaid", "collected"] },
+              })
+              .sort({ createdAt: -1 })
+              .toArray()
+          : Promise.resolve([]),
       ]);
 
-      const ledger = buildStudentLedger(student, incomes, dbCategories, referenceDate);
+      const ledger = buildStudentLedger(
+        student,
+        incomes,
+        dbCategories,
+        referenceDate,
+        studentDueVouchers,
+      );
       res.json({ success: true, data: ledger });
     } catch (error) {
       console.error("Student ledger error:", error);
@@ -2792,9 +2939,9 @@ function financeRoutes(collections, authHelpers = {}) {
         .map((s) => String(s.studentId || "").trim())
         .filter(Boolean);
 
-      const allStudentIncomes =
+      const [allStudentIncomes, allStudentDueVouchers] = await Promise.all([
         studentIds.length > 0
-          ? await financeIncomesCollection
+          ? financeIncomesCollection
               .find({
                 $or: [
                   { studentId: { $in: studentIds } },
@@ -2804,7 +2951,17 @@ function financeRoutes(collections, authHelpers = {}) {
                 status: { $ne: "rejected" },
               })
               .toArray()
-          : [];
+          : Promise.resolve([]),
+        studentIds.length > 0 && financeDueVouchersCollection
+          ? financeDueVouchersCollection
+              .find({
+                studentId: { $in: studentIds },
+                status: { $in: ["unpaid", "collected"] },
+              })
+              .sort({ createdAt: -1 })
+              .toArray()
+          : Promise.resolve([]),
+      ]);
 
       const incomesByStudentId = new Map();
       for (const tx of allStudentIncomes) {
@@ -2819,13 +2976,34 @@ function financeRoutes(collections, authHelpers = {}) {
         incomesByStudentId.get(sid).push(tx);
       }
 
+      const dueVouchersByStudentId = new Map();
+      for (const dv of allStudentDueVouchers) {
+        const sid = String(dv.studentId || "").trim();
+        if (!sid) continue;
+        if (!dueVouchersByStudentId.has(sid)) {
+          dueVouchersByStudentId.set(sid, []);
+        }
+        dueVouchersByStudentId.get(sid).push(dv);
+      }
+
       const ledgers = students
         .map((s) => {
           const sid = String(s.studentId || "").trim();
           const studentIncomes = incomesByStudentId.get(sid) || [];
-          return buildStudentLedger(s, studentIncomes, dbCategories, referenceDate);
+          const studentDueVouchers = dueVouchersByStudentId.get(sid) || [];
+          return buildStudentLedger(
+            s,
+            studentIncomes,
+            dbCategories,
+            referenceDate,
+            studentDueVouchers,
+          );
         })
-        .filter((l) => (onlyWithDue ? l.summary.currentDue > 0 : true));
+        .filter((l) =>
+          onlyWithDue
+            ? l.summary.netPayable > 0 || l.summary.currentDue > 0
+            : true,
+        );
 
       res.json({
         success: true,
@@ -2838,6 +3016,298 @@ function financeRoutes(collections, authHelpers = {}) {
       res.status(500).json({
         success: false,
         message: "বকেয়া তালিকা লোড করতে সমস্যা হয়েছে।",
+      });
+    }
+  });
+
+  /**
+   * ৬.৪. বকেয়া ভাউচার (Due Voucher) সংরক্ষণ, তালিকা, আপডেট ও বাতিল API
+   * Endpoints:
+   *  - GET    /api/finance/due-vouchers
+   *  - POST   /api/finance/due-vouchers
+   *  - PUT    /api/finance/due-vouchers/:id
+   *  - DELETE /api/finance/due-vouchers/:id
+   */
+  const normalizeDueVoucherBody = (body = {}) => {
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    const items = rawItems
+      .map((item, idx) => {
+        const amount = round2(Math.max(0, parseFloat(item?.amount) || 0));
+        const defaultAmount = round2(
+          Math.max(0, parseFloat(item?.defaultAmount ?? item?.amount) || 0),
+        );
+        const basePaidAmount = round2(
+          Math.max(0, parseFloat(item?.basePaidAmount) || 0),
+        );
+        const category = ["monthly", "session", "optional", "custom"].includes(
+          item?.category,
+        )
+          ? item.category
+          : "custom";
+        return {
+          key: String(item?.key || `${category}-${idx}`),
+          category,
+          ...(item?.month ? { month: String(item.month).trim() } : {}),
+          head: sanitizeFeeHead(item?.head || item?.label || "বকেয়া ফি"),
+          label: sanitizeFeeHead(item?.label || item?.head || "বকেয়া ফি"),
+          detail: sanitizeFeeHead(item?.detail || ""),
+          defaultAmount,
+          basePaidAmount,
+          amount,
+        };
+      })
+      .filter((it) => it.label && (it.amount > 0 || it.category === "monthly" || it.category === "session"));
+
+    const subtotal = round2(items.reduce((sum, it) => sum + it.amount, 0));
+    const lateFee = round2(Math.max(0, parseFloat(body.lateFee) || 0));
+    const grossAmount = round2(subtotal + lateFee);
+    const rawDiscount = round2(
+      Math.max(0, parseFloat(body.discountAmount ?? body.discount) || 0),
+    );
+    const discountAmount = round2(Math.min(grossAmount, rawDiscount));
+    const netAmount = round2(Math.max(0, grossAmount - discountAmount));
+
+    const monthOverrides = {};
+    let sessionFeeOverride = null;
+    for (const it of items) {
+      if (it.category === "monthly" && it.month && /^\d{4}-\d{2}$/.test(it.month)) {
+        monthOverrides[it.month] = {
+          editedDueAmount: it.amount,
+          defaultDueAmount: it.defaultAmount,
+          basePaidAmount: it.basePaidAmount,
+          effectiveExpected: round2(it.basePaidAmount + it.amount),
+        };
+      } else if (it.category === "session") {
+        sessionFeeOverride = {
+          editedDueAmount: it.amount,
+          defaultDueAmount: it.defaultAmount,
+          basePaidAmount: it.basePaidAmount,
+          effectiveExpected: round2(it.basePaidAmount + it.amount),
+          sessionYear: String(body.activeSessionYear || "").trim(),
+        };
+      }
+    }
+
+    const selectedMonths = Array.isArray(body.selectedMonths)
+      ? body.selectedMonths.map((m) => String(m).trim()).filter((m) => /^\d{4}-\d{2}$/.test(m))
+      : Object.keys(monthOverrides);
+
+    return {
+      items,
+      selectedMonths,
+      monthOverrides,
+      sessionFeeOverride,
+      includeSessionFee: Boolean(body.includeSessionFee || sessionFeeOverride),
+      subtotal,
+      lateFee,
+      grossAmount,
+      discountAmount,
+      netAmount,
+      issueDate: String(body.issueDate || getTodayDhakaDateStr()).trim(),
+      lastPaymentDate: String(body.lastPaymentDate || "").trim(),
+      activeSessionYear: String(body.activeSessionYear || "").trim(),
+      guardianNote: sanitizeFeeHead(body.guardianNote || ""),
+    };
+  };
+
+  router.get("/api/finance/due-vouchers", async (req, res) => {
+    try {
+      if (!financeDueVouchersCollection) {
+        return res.json({ success: true, data: [] });
+      }
+      const query = {};
+      if (req.query.studentId) {
+        query.studentId = bnToEnDigits(String(req.query.studentId).trim());
+      }
+      if (req.query.status && req.query.status !== "all") {
+        query.status = String(req.query.status).trim();
+      }
+      const list = await financeDueVouchersCollection
+        .find(query)
+        .sort({ updatedAt: -1, createdAt: -1 })
+        .limit(200)
+        .toArray();
+      res.json({ success: true, data: list });
+    } catch (error) {
+      console.error("Fetch due vouchers error:", error);
+      res.status(500).json({
+        success: false,
+        message: "বকেয়া ভাউচার তালিকা আনতে সমস্যা হয়েছে।",
+      });
+    }
+  });
+
+  router.post("/api/finance/due-vouchers", async (req, res) => {
+    try {
+      if (!financeDueVouchersCollection) {
+        return res.status(500).json({
+          success: false,
+          message: "বকেয়া ভাউচার কালেকশন কনফিগার করা নেই।",
+        });
+      }
+
+      const studentId = bnToEnDigits(
+        String(req.body?.studentId || req.body?.student?.studentId || "").trim(),
+      );
+      if (!studentId) {
+        return res.status(400).json({
+          success: false,
+          message: "শিক্ষার্থীর আইডি প্রদান করা আবশ্যক।",
+        });
+      }
+
+      const normalized = normalizeDueVoucherBody(req.body);
+      if (normalized.items.length === 0 && normalized.lateFee <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: "কমপক্ষে একটি বকেয়া খাত নির্বাচন করা আবশ্যক।",
+        });
+      }
+
+      const authUser = getAuthUser ? await getAuthUser(req) : null;
+      const compactDate = normalized.issueDate.replace(/-/g, "").slice(2) || "000000";
+      let voucherNo = String(req.body?.voucherNo || "").trim() || `DUE-${compactDate}-${studentId}`;
+
+      // Ensure unique voucherNo if same-day re-created after superseded/collected
+      const existingSameNo = await financeDueVouchersCollection.findOne({ voucherNo });
+      if (existingSameNo) {
+        const suffix = String(Date.now()).slice(-4);
+        voucherNo = `DUE-${compactDate}-${studentId}-${suffix}`;
+      }
+
+      // Supersede any previous active unpaid due voucher for this student (zero double-counting)
+      await financeDueVouchersCollection.updateMany(
+        { studentId, status: "unpaid" },
+        { $set: { status: "superseded", updatedAt: new Date() } },
+      );
+
+      const studentObj = req.body?.student || {};
+      const now = new Date();
+      const doc = {
+        voucherNo,
+        studentId,
+        studentName: String(studentObj.name || req.body?.studentName || "N/A").trim(),
+        className: String(studentObj.className || req.body?.className || "N/A").trim(),
+        roll: String(studentObj.roll || req.body?.roll || "").trim(),
+        residentialType: String(studentObj.residentialType || "অনাবাসিক").trim(),
+        fatherName: String(studentObj.fatherName || "").trim(),
+        fatherMobile: String(studentObj.fatherMobile || "").trim(),
+        ...normalized,
+        status: "unpaid",
+        linkedIncomeId: null,
+        linkedReceiptNo: "",
+        collectedAt: null,
+        createdBy: authUser?.email || req.headers["x-user-email"] || "",
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const insertRes = await financeDueVouchersCollection.insertOne(doc);
+      res.status(201).json({
+        success: true,
+        message: "বকেয়া ভাউচার সফলভাবে সংরক্ষণ করা হয়েছে!",
+        insertedId: insertRes.insertedId,
+        data: { ...doc, _id: insertRes.insertedId },
+      });
+    } catch (error) {
+      console.error("Save due voucher error:", error);
+      res.status(500).json({
+        success: false,
+        message: "বকেয়া ভাউচার সংরক্ষণ করতে সমস্যা হয়েছে।",
+      });
+    }
+  });
+
+  router.put("/api/finance/due-vouchers/:id", async (req, res) => {
+    try {
+      if (!financeDueVouchersCollection) {
+        return res.status(500).json({
+          success: false,
+          message: "বকেয়া ভাউচার কালেকশন কনফিগার করা নেই।",
+        });
+      }
+      const { id } = req.params;
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({ success: false, message: "অকার্যকর ভাউচার আইডি।" });
+      }
+
+      const existing = await financeDueVouchersCollection.findOne({ _id: new ObjectId(id) });
+      if (!existing) {
+        return res.status(404).json({ success: false, message: "বকেয়া ভাউচার পাওয়া যায়নি।" });
+      }
+      if (existing.status === "collected") {
+        return res.status(400).json({
+          success: false,
+          message: "ইতিমধ্যে আদায়কৃত বকেয়া ভাউচার পরিবর্তন করা যাবে না।",
+        });
+      }
+
+      const normalized = normalizeDueVoucherBody(req.body);
+      if (normalized.items.length === 0 && normalized.lateFee <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: "কমপক্ষে একটি বকেয়া খাত নির্বাচন করা আবশ্যক।",
+        });
+      }
+
+      const now = new Date();
+      await financeDueVouchersCollection.updateOne(
+        { _id: new ObjectId(id) },
+        {
+          $set: {
+            ...normalized,
+            updatedAt: now,
+          },
+        },
+      );
+
+      const updated = await financeDueVouchersCollection.findOne({ _id: new ObjectId(id) });
+      res.json({
+        success: true,
+        message: "বকেয়া ভাউচার সফলভাবে আপডেট করা হয়েছে!",
+        data: updated,
+      });
+    } catch (error) {
+      console.error("Update due voucher error:", error);
+      res.status(500).json({
+        success: false,
+        message: "বকেয়া ভাউচার আপডেট করতে সমস্যা হয়েছে।",
+      });
+    }
+  });
+
+  router.delete("/api/finance/due-vouchers/:id", async (req, res) => {
+    try {
+      if (!financeDueVouchersCollection) {
+        return res.status(500).json({
+          success: false,
+          message: "বকেয়া ভাউচার কালেকশন কনফিগার করা নেই।",
+        });
+      }
+      const { id } = req.params;
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({ success: false, message: "অকার্যকর ভাউচার আইডি।" });
+      }
+      const existing = await financeDueVouchersCollection.findOne({ _id: new ObjectId(id) });
+      if (!existing) {
+        return res.status(404).json({ success: false, message: "বকেয়া ভাউচার পাওয়া যায়নি।" });
+      }
+      if (existing.status === "collected") {
+        return res.status(400).json({
+          success: false,
+          message: "আদায়কৃত বকেয়া ভাউচার মুছে ফেলা যাবে না।",
+        });
+      }
+      await financeDueVouchersCollection.deleteOne({ _id: new ObjectId(id) });
+      res.json({
+        success: true,
+        message: "সংরক্ষিত বকেয়া ভাউচার বাতিল করা হয়েছে এবং ডিফল্ট হার পুনরুদ্ধার হয়েছে।",
+      });
+    } catch (error) {
+      console.error("Delete due voucher error:", error);
+      res.status(500).json({
+        success: false,
+        message: "বকেয়া ভাউচার বাতিল করতে সমস্যা হয়েছে।",
       });
     }
   });

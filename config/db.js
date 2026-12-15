@@ -61,6 +61,7 @@ async function connectDB() {
     financeExpensesCollection: database.collection("finance_expenses"),
     financeAdvancesCollection: database.collection("finance_advances"),
     financeCategoriesCollection: database.collection("finance_categories"),
+    financeDueVouchersCollection: database.collection("finance_due_vouchers"),
     teachersCollection: database.collection("teachers"),
     usersCollection: database.collection("user"),
     accountsCollection: database.collection("account"),
@@ -124,6 +125,25 @@ async function connectDB() {
         idxErr?.message || idxErr,
       );
     });
+
+  // বকেয়া ভাউচার ইনডেক্স (DUE-YYMMDD-StudentId)
+  collections.financeDueVouchersCollection
+    .createIndex(
+      { voucherNo: 1 },
+      { unique: true, name: "unique_due_voucher_no" },
+    )
+    .catch((idxErr) => {
+      console.warn(
+        "Finance due voucher unique index warning:",
+        idxErr?.message || idxErr,
+      );
+    });
+  collections.financeDueVouchersCollection
+    .createIndex(
+      { studentId: 1, status: 1, createdAt: -1 },
+      { name: "idx_due_vouchers_student_status" },
+    )
+    .catch(() => {});
 
   return { client, database, collections };
 }
