@@ -59,6 +59,7 @@ async function connectDB() {
     seatPlansCollection: database.collection("seat_plan"),
     financeIncomesCollection: database.collection("finance_incomes"),
     financeExpensesCollection: database.collection("finance_expenses"),
+    financeAdvancesCollection: database.collection("finance_advances"),
     financeCategoriesCollection: database.collection("finance_categories"),
     teachersCollection: database.collection("teachers"),
     usersCollection: database.collection("user"),
@@ -110,6 +111,19 @@ async function connectDB() {
       { name: "idx_teacher_attendance_email_date" },
     )
     .catch(() => {});
+
+  // অগ্রিম ভাউচার ইউনিক ইনডেক্স (ADB-ddmmyy001)
+  collections.financeAdvancesCollection
+    .createIndex(
+      { advanceNo: 1 },
+      { unique: true, name: "unique_advance_no" },
+    )
+    .catch((idxErr) => {
+      console.warn(
+        "Finance advance unique index warning:",
+        idxErr?.message || idxErr,
+      );
+    });
 
   return { client, database, collections };
 }

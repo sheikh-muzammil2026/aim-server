@@ -8,9 +8,11 @@ function financeRoutes(collections, authHelpers = {}) {
   const { getAuthUser, isAdminUser } = authHelpers;
   const adminOnly = requireAdmin(getAuthUser || (async () => null));
   const {
+    countersCollection,
     fundsCollection,
     financeIncomesCollection,
     financeExpensesCollection,
+    financeAdvancesCollection,
     financeCategoriesCollection,
     studentsCollection,
   } = collections;
@@ -614,6 +616,28 @@ function financeRoutes(collections, authHelpers = {}) {
           accountNumber: 1,
           status: 1,
         }),
+        financeExpensesCollection.createIndex({ advanceId: 1 }),
+        ...(financeAdvancesCollection
+          ? [
+              financeAdvancesCollection.createIndex(
+                { advanceNo: 1 },
+                { unique: true, name: "unique_advance_no" },
+              ),
+              financeAdvancesCollection.createIndex({
+                status: 1,
+                accountNumber: 1,
+                issueDate: -1,
+              }),
+              financeAdvancesCollection.createIndex({
+                issueMonth: 1,
+                accountNumber: 1,
+              }),
+              financeAdvancesCollection.createIndex({
+                settledMonth: 1,
+                accountNumber: 1,
+              }),
+            ]
+          : []),
       ]);
 
       const now = new Date();
@@ -775,6 +799,250 @@ function financeRoutes(collections, authHelpers = {}) {
     return candidateId;
   };
 
+  // সরাসরি (অগ্রিম-বহির্ভূত) ব্যয় ফিল্টার — নগদ ব্যালেন্সে ডাবল-কাউন্টিং রোধ করে
+  const DIRECT_EXPENSE_MATCH = {
+    $or: [
+      { advanceId: { $exists: false } },
+      { advanceId: null },
+      { advanceId: "" },
+    ],
+  };
+
+  const buildDirectExpenseFilter = (baseFilter = {}) => {
+    if (baseFilter.$or) {
+      return { $and: [baseFilter, DIRECT_EXPENSE_MATCH] };
+    }
+    return { ...baseFilter, ...DIRECT_EXPENSE_MATCH };
+  };
+
+  // Asia/Dhaka টাইমজোনে issueDate থেকে ৬-অঙ্কের ddmmyy ফরম্যাট (যেমন 2026-12-15 -> 151226)
+  const formatDhakaDdMmYy = (dateStr) => {
+    const clean =
+      typeof dateStr === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim())
+        ? dateStr.trim()
+        : getTodayDhakaDateStr();
+    const [yyyy, mm, dd] = clean.split("-");
+    return `${dd}${mm}${yyyy.slice(-2)}`;
+  };
+
+  // কনকারেন্সি-সেফ ইউনিক অগ্রিম ভাউচার আইডি জেনারেশন: ADB-ddmmyy001 (e.g. ADB-151226001)
+  const generateAdvanceNo = async (issueDateStr) => {
+    const datePart = formatDhakaDdMmYy(issueDateStr);
+    const counterKey = `ADB-${datePart}`;
+
+    for (let attempt = 0; attempt < 10; attempt++) {
+      let seqNum = 1;
+      if (countersCollection) {
+        const counterRes = await countersCollection.findOneAndUpdate(
+          { _id: counterKey },
+          {
+            $inc: { seq: 1 },
+            $setOnInsert: { createdAt: new Date() },
+          },
+          { upsert: true, returnDocument: "after" },
+        );
+        const seqDoc = counterRes?.value || counterRes;
+        seqNum = Number(seqDoc?.seq || 1);
+      } else {
+        const existingCount = await financeAdvancesCollection.countDocuments({
+          advanceNo: { $regex: `^${counterKey}` },
+        });
+        seqNum = existingCount + 1 + attempt;
+      }
+
+      const candidate = `${counterKey}${String(seqNum).padStart(3, "0")}`;
+      const exists = await financeAdvancesCollection.findOne(
+        { advanceNo: candidate },
+        { projection: { _id: 1 } },
+      );
+      if (!exists) return candidate;
+    }
+
+    throw new Error("ইউনিক অগ্রিম ভাউচার নম্বর তৈরি করতে সমস্যা হয়েছে।");
+  };
+
+  // ফান্ড-ভিত্তিক অগ্রিম নগদ বহিঃপ্রবাহ (Issued - Returned + ExtraPaid) এগ্রিগেশন হেল্পার
+  const getAdvanceCashOutflowByFund = async (
+    monthCondition = null,
+    accountNumber = null,
+  ) => {
+    if (!financeAdvancesCollection) {
+      return { byFund: {}, total: 0 };
+    }
+
+    const baseAccMatch =
+      accountNumber && accountNumber !== "all"
+        ? { accountNumber: String(accountNumber).trim() }
+        : {};
+
+    const issuedMatch = { ...baseAccMatch };
+    const returnedMatch = {
+      ...baseAccMatch,
+      status: "settled",
+      returnedAmount: { $gt: 0 },
+    };
+    const extraMatch = {
+      ...baseAccMatch,
+      status: "settled",
+      extraPaidAmount: { $gt: 0 },
+    };
+
+    if (monthCondition !== null && monthCondition !== undefined) {
+      issuedMatch.issueMonth = monthCondition;
+      returnedMatch.settledMonth = monthCondition;
+      extraMatch.settledMonth = monthCondition;
+    }
+
+    const [issuedAgg, returnedAgg, extraAgg] = await Promise.all([
+      financeAdvancesCollection
+        .aggregate([
+          { $match: issuedMatch },
+          {
+            $group: {
+              _id: { $ifNull: ["$accountNumber", DEFAULT_ACCOUNT_NUMBER] },
+              total: { $sum: "$advanceAmount" },
+            },
+          },
+        ])
+        .toArray(),
+      financeAdvancesCollection
+        .aggregate([
+          { $match: returnedMatch },
+          {
+            $group: {
+              _id: { $ifNull: ["$accountNumber", DEFAULT_ACCOUNT_NUMBER] },
+              total: { $sum: "$returnedAmount" },
+            },
+          },
+        ])
+        .toArray(),
+      financeAdvancesCollection
+        .aggregate([
+          { $match: extraMatch },
+          {
+            $group: {
+              _id: { $ifNull: ["$accountNumber", DEFAULT_ACCOUNT_NUMBER] },
+              total: { $sum: "$extraPaidAmount" },
+            },
+          },
+        ])
+        .toArray(),
+    ]);
+
+    const byFund = {};
+    for (const row of issuedAgg) {
+      byFund[row._id] = round2((byFund[row._id] || 0) + (row.total || 0));
+    }
+    for (const row of returnedAgg) {
+      byFund[row._id] = round2((byFund[row._id] || 0) - (row.total || 0));
+    }
+    for (const row of extraAgg) {
+      byFund[row._id] = round2((byFund[row._id] || 0) + (row.total || 0));
+    }
+
+    const total = round2(
+      Object.values(byFund).reduce((sum, val) => sum + (val || 0), 0),
+    );
+    return { byFund, total };
+  };
+
+  // সংযুক্ত ব্যয় ভাউচারগুলোর ভিত্তিতে অগ্রিমের adjustedAmount, remainingBalance ও ভাউচার স্ন্যাপশট পুনঃগণনা
+  const recalculateAdvanceTotals = async (advanceId) => {
+    if (!financeAdvancesCollection || !advanceId) return null;
+    const strId = String(advanceId).trim();
+    if (!ObjectId.isValid(strId)) return null;
+
+    const advance = await financeAdvancesCollection.findOne({
+      _id: new ObjectId(strId),
+    });
+    if (!advance) return null;
+
+    const linkedVouchers = await financeExpensesCollection
+      .find({
+        advanceId: strId,
+        status: { $ne: "rejected" },
+      })
+      .sort({ date: 1, createdAt: 1, _id: 1 })
+      .toArray();
+
+    const totalAdvance = round2(advance.advanceAmount || 0);
+    let runningAdjusted = 0;
+
+    for (const voucher of linkedVouchers) {
+      const currentAmt = round2(voucher.totalExpense || 0);
+      const previousAdjusted = round2(runningAdjusted);
+      const afterAdjusted = round2(previousAdjusted + currentAmt);
+      const remainingAfterVoucher = round2(totalAdvance - afterAdjusted);
+
+      const nextSnapshot = {
+        advanceId: strId,
+        advanceNo: advance.advanceNo,
+        advanceAmount: totalAdvance,
+        previousAdjusted,
+        currentVoucherAmount: currentAmt,
+        remainingAfterVoucher,
+      };
+
+      const prevSnap = voucher.advanceSnapshot || {};
+      const snapshotChanged =
+        prevSnap.advanceNo !== nextSnapshot.advanceNo ||
+        round2(prevSnap.advanceAmount || 0) !== nextSnapshot.advanceAmount ||
+        round2(prevSnap.previousAdjusted || 0) !== nextSnapshot.previousAdjusted ||
+        round2(prevSnap.currentVoucherAmount || 0) !== nextSnapshot.currentVoucherAmount ||
+        round2(prevSnap.remainingAfterVoucher || 0) !== nextSnapshot.remainingAfterVoucher ||
+        voucher.advanceNo !== advance.advanceNo;
+
+      if (snapshotChanged) {
+        await financeExpensesCollection.updateOne(
+          { _id: voucher._id },
+          {
+            $set: {
+              advanceNo: advance.advanceNo,
+              advanceAmount: totalAdvance,
+              balance: remainingAfterVoucher,
+              advanceSnapshot: nextSnapshot,
+              isAdvanceAdjustment: true,
+            },
+          },
+        );
+        voucher.advanceSnapshot = nextSnapshot;
+        voucher.advanceNo = advance.advanceNo;
+        voucher.advanceAmount = totalAdvance;
+        voucher.balance = remainingAfterVoucher;
+      }
+
+      runningAdjusted = afterAdjusted;
+    }
+
+    const adjustedAmount = round2(runningAdjusted);
+    const returnedAmount = round2(advance.returnedAmount || 0);
+    const extraPaidAmount = round2(advance.extraPaidAmount || 0);
+    const remainingBalance =
+      advance.status === "settled"
+        ? round2(totalAdvance - adjustedAmount - returnedAmount + extraPaidAmount)
+        : round2(totalAdvance - adjustedAmount - returnedAmount);
+
+    await financeAdvancesCollection.updateOne(
+      { _id: advance._id },
+      {
+        $set: {
+          adjustedAmount,
+          remainingBalance,
+          linkedVoucherCount: linkedVouchers.length,
+          updatedAt: new Date(),
+        },
+      },
+    );
+
+    return {
+      ...advance,
+      adjustedAmount,
+      remainingBalance,
+      linkedVoucherCount: linkedVouchers.length,
+      linkedVouchers,
+    };
+  };
+
   /**
    * ০. অটো রসিদ / ভাউচার নম্বর জেনারেট করার API
    * Endpoint: GET /api/finance/next-receipt-no
@@ -908,6 +1176,7 @@ function financeRoutes(collections, authHelpers = {}) {
         accountNumber,
         receiverName,
         advanceAmount,
+        advanceId,
         chequeNo,
         date,
         month,
@@ -926,7 +1195,37 @@ function financeRoutes(collections, authHelpers = {}) {
       const totalExpense = round2(
         items.reduce((sum, item) => sum + (parseFloat(item.amount) || 0), 0),
       );
-      const parsedAdvance = round2(parseFloat(advanceAmount) || 0);
+
+      let linkedAdvance = null;
+      const cleanAdvanceId = advanceId ? String(advanceId).trim() : "";
+      if (cleanAdvanceId) {
+        if (!ObjectId.isValid(cleanAdvanceId)) {
+          return res.status(400).json({
+            success: false,
+            message: "অকার্যকর অগ্রিম ভাউচার আইডি।",
+          });
+        }
+        linkedAdvance = await financeAdvancesCollection.findOne({
+          _id: new ObjectId(cleanAdvanceId),
+        });
+        if (!linkedAdvance) {
+          return res.status(404).json({
+            success: false,
+            message: "নির্বাচিত অগ্রিম রেকর্ডটি পাওয়া যায়নি।",
+          });
+        }
+        if (linkedAdvance.status === "settled") {
+          return res.status(400).json({
+            success: false,
+            message:
+              "এই অগ্রিম হিসাবটি ইতিমধ্যে সমন্বয় ও ক্লোজ করা হয়েছে। নতুন ভাউচার যুক্ত করা যাবে না।",
+          });
+        }
+      }
+
+      const parsedAdvance = linkedAdvance
+        ? round2(linkedAdvance.advanceAmount || 0)
+        : round2(parseFloat(advanceAmount) || 0);
       const balance = round2(parsedAdvance - totalExpense);
       let finalVoucherNo = voucherNo ? String(voucherNo).trim() : "";
       if (
@@ -938,13 +1237,21 @@ function financeRoutes(collections, authHelpers = {}) {
         finalVoucherNo = await getNextFinanceId("expense", date);
       }
 
-      const fundAttribution = resolveFundAttribution(accountNumber, items);
+      const effectiveAccountNumber =
+        linkedAdvance?.accountNumber || accountNumber;
+      const fundAttribution = resolveFundAttribution(
+        effectiveAccountNumber,
+        items,
+      );
 
       const newExpense = {
         voucherNo: finalVoucherNo,
         ...fundAttribution,
-        receiverName: receiverName || "N/A",
+        receiverName: receiverName || linkedAdvance?.recipientName || "N/A",
         advanceAmount: parsedAdvance,
+        advanceId: linkedAdvance ? String(linkedAdvance._id) : null,
+        advanceNo: linkedAdvance ? linkedAdvance.advanceNo : null,
+        isAdvanceAdjustment: Boolean(linkedAdvance),
         chequeNo: chequeNo || "",
         date,
         month, // format: YYYY-MM
@@ -965,11 +1272,23 @@ function financeRoutes(collections, authHelpers = {}) {
       };
 
       const result = await financeExpensesCollection.insertOne(newExpense);
+      let savedExpense = { ...newExpense, _id: result.insertedId };
+
+      if (linkedAdvance) {
+        await recalculateAdvanceTotals(linkedAdvance._id);
+        const refreshed = await financeExpensesCollection.findOne({
+          _id: result.insertedId,
+        });
+        if (refreshed) savedExpense = refreshed;
+      }
+
       res.status(201).json({
         success: true,
-        message: "ব্যয়ের তথ্য সফলভাবে ভাউচার হিসেবে সংরক্ষণ করা হয়েছে!",
+        message: linkedAdvance
+          ? `ব্যয়ের ভাউচারটি অগ্রিম (${linkedAdvance.advanceNo}) এর সাথে সফলভাবে সমন্বয় করা হয়েছে!`
+          : "ব্যয়ের তথ্য সফলভাবে ভাউচার হিসেবে সংরক্ষণ করা হয়েছে!",
         insertedId: result.insertedId,
-        data: newExpense,
+        data: savedExpense,
       });
     } catch (error) {
       console.error("Expense save error:", error);
@@ -995,40 +1314,42 @@ function financeRoutes(collections, authHelpers = {}) {
         funds = await initializeFinanceFundsAndIndexes();
       }
 
-      const [incomeByFundAgg, expenseByFundAgg] = await Promise.all([
-        financeIncomesCollection
-          .aggregate([
-            {
-              $match: {
-                status: { $ne: "pending" },
-                month: { $gte: "2026-10" },
+      const [incomeByFundAgg, directExpenseByFundAgg, advanceOutflow] =
+        await Promise.all([
+          financeIncomesCollection
+            .aggregate([
+              {
+                $match: {
+                  status: { $ne: "pending" },
+                  month: { $gte: "2026-10" },
+                },
               },
-            },
-            {
-              $group: {
-                _id: { $ifNull: ["$accountNumber", DEFAULT_ACCOUNT_NUMBER] },
-                total: { $sum: "$totalIncome" },
+              {
+                $group: {
+                  _id: { $ifNull: ["$accountNumber", DEFAULT_ACCOUNT_NUMBER] },
+                  total: { $sum: "$totalIncome" },
+                },
               },
-            },
-          ])
-          .toArray(),
-        financeExpensesCollection
-          .aggregate([
-            {
-              $match: {
-                status: { $ne: "pending" },
-                month: { $gte: "2026-10" },
+            ])
+            .toArray(),
+          financeExpensesCollection
+            .aggregate([
+              {
+                $match: buildDirectExpenseFilter({
+                  status: { $ne: "pending" },
+                  month: { $gte: "2026-10" },
+                }),
               },
-            },
-            {
-              $group: {
-                _id: { $ifNull: ["$accountNumber", DEFAULT_ACCOUNT_NUMBER] },
-                total: { $sum: "$totalExpense" },
+              {
+                $group: {
+                  _id: { $ifNull: ["$accountNumber", DEFAULT_ACCOUNT_NUMBER] },
+                  total: { $sum: "$totalExpense" },
+                },
               },
-            },
-          ])
-          .toArray(),
-      ]);
+            ])
+            .toArray(),
+          getAdvanceCashOutflowByFund({ $gte: "2026-10" }),
+        ]);
 
       const incomeMap = {};
       incomeByFundAgg.forEach((row) => {
@@ -1036,8 +1357,11 @@ function financeRoutes(collections, authHelpers = {}) {
       });
 
       const expenseMap = {};
-      expenseByFundAgg.forEach((row) => {
+      directExpenseByFundAgg.forEach((row) => {
         expenseMap[row._id] = round2(row.total);
+      });
+      Object.entries(advanceOutflow.byFund || {}).forEach(([acc, amt]) => {
+        expenseMap[acc] = round2((expenseMap[acc] || 0) + amt);
       });
 
       const enrichedFunds = funds.map((f) => {
@@ -1162,21 +1486,28 @@ function financeRoutes(collections, authHelpers = {}) {
             ? String(new Date().getFullYear())
             : "all";
 
+      let periodMonthCondition = null;
       if (resolvedYear !== "all") {
         if (month && month !== "all") {
           const formattedMonth = String(month).padStart(2, "0");
           targetMonthLabel = `${resolvedYear}-${formattedMonth}`;
           periodIncomeFilter.month = targetMonthLabel;
           periodExpenseFilter.month = targetMonthLabel;
+          periodMonthCondition = targetMonthLabel;
         } else {
           targetMonthLabel = `${resolvedYear}`;
           periodIncomeFilter.month = { $regex: `^${resolvedYear}-` };
           periodExpenseFilter.month = { $regex: `^${resolvedYear}-` };
+          periodMonthCondition = { $regex: `^${resolvedYear}-` };
         }
       }
 
-      // ৩. পিরিয়ড অনুযায়ী ফান্ড-ভিত্তিক আয় ও ব্যয় এগ্রিগেশন
-      const [periodIncomeByFund, periodExpenseByFund] = await Promise.all([
+      // ৩. পিরিয়ড অনুযায়ী ফান্ড-ভিত্তিক আয় ও ব্যয় এগ্রিগেশন (সরাসরি ব্যয় + অগ্রিম নগদ বহিঃপ্রবাহ — ডাবল কাউন্টিং মুক্ত)
+      const [
+        periodIncomeByFund,
+        periodDirectExpenseByFund,
+        periodAdvanceOutflow,
+      ] = await Promise.all([
         financeIncomesCollection
           .aggregate([
             { $match: periodIncomeFilter },
@@ -1190,7 +1521,7 @@ function financeRoutes(collections, authHelpers = {}) {
           .toArray(),
         financeExpensesCollection
           .aggregate([
-            { $match: periodExpenseFilter },
+            { $match: buildDirectExpenseFilter(periodExpenseFilter) },
             {
               $group: {
                 _id: { $ifNull: ["$accountNumber", DEFAULT_ACCOUNT_NUMBER] },
@@ -1199,6 +1530,7 @@ function financeRoutes(collections, authHelpers = {}) {
             },
           ])
           .toArray(),
+        getAdvanceCashOutflowByFund(periodMonthCondition, selectedAcc),
       ]);
 
       const periodIncMap = {};
@@ -1206,8 +1538,11 @@ function financeRoutes(collections, authHelpers = {}) {
         periodIncMap[r._id] = round2(r.total);
       });
       const periodExpMap = {};
-      periodExpenseByFund.forEach((r) => {
+      periodDirectExpenseByFund.forEach((r) => {
         periodExpMap[r._id] = round2(r.total);
+      });
+      Object.entries(periodAdvanceOutflow.byFund || {}).forEach(([acc, amt]) => {
+        periodExpMap[acc] = round2((periodExpMap[acc] || 0) + amt);
       });
 
       // ৪. রোলিং ওপেনিং ব্যালেন্স ক্যালকুলেশন (প্রতিটি ফান্ডের নিজস্ব openingMonth অ্যাঙ্কর থেকে)
@@ -1230,14 +1565,18 @@ function financeRoutes(collections, authHelpers = {}) {
             let priorInc = 0;
             let priorExp = 0;
             if (targetMonthLabel > anchorMonth) {
-              const [pIncAgg, pExpAgg] = await Promise.all([
+              const priorMonthCond = {
+                $gte: anchorMonth,
+                $lt: targetMonthLabel,
+              };
+              const [pIncAgg, pExpAgg, pAdvOut] = await Promise.all([
                 financeIncomesCollection
                   .aggregate([
                     {
                       $match: {
                         accountNumber: accNo,
                         status: { $ne: "pending" },
-                        month: { $gte: anchorMonth, $lt: targetMonthLabel },
+                        month: priorMonthCond,
                       },
                     },
                     { $group: { _id: null, total: { $sum: "$totalIncome" } } },
@@ -1246,30 +1585,34 @@ function financeRoutes(collections, authHelpers = {}) {
                 financeExpensesCollection
                   .aggregate([
                     {
-                      $match: {
+                      $match: buildDirectExpenseFilter({
                         accountNumber: accNo,
                         status: { $ne: "pending" },
-                        month: { $gte: anchorMonth, $lt: targetMonthLabel },
-                      },
+                        month: priorMonthCond,
+                      }),
                     },
                     { $group: { _id: null, total: { $sum: "$totalExpense" } } },
                   ])
                   .toArray(),
+                getAdvanceCashOutflowByFund(priorMonthCond, accNo),
               ]);
               priorInc = round2(pIncAgg[0]?.total || 0);
-              priorExp = round2(pExpAgg[0]?.total || 0);
+              priorExp = round2(
+                (pExpAgg[0]?.total || 0) + (pAdvOut.byFund[accNo] || 0),
+              );
             }
             fundOpening = round2(initialSeed + priorInc - priorExp);
           } else {
             // অ্যাঙ্কর মাসের পূর্ববর্তী মাসের (যেমন < 2026-10) জন্য শুধুমাত্র পূর্ববর্তী লেনদেনগুলোর সমষ্টি
-            const [pIncAgg, pExpAgg] = await Promise.all([
+            const priorMonthCond = { $lt: targetMonthLabel };
+            const [pIncAgg, pExpAgg, pAdvOut] = await Promise.all([
               financeIncomesCollection
                 .aggregate([
                   {
                     $match: {
                       accountNumber: accNo,
                       status: { $ne: "pending" },
-                      month: { $lt: targetMonthLabel },
+                      month: priorMonthCond,
                     },
                   },
                   { $group: { _id: null, total: { $sum: "$totalIncome" } } },
@@ -1278,32 +1621,35 @@ function financeRoutes(collections, authHelpers = {}) {
               financeExpensesCollection
                 .aggregate([
                   {
-                    $match: {
+                    $match: buildDirectExpenseFilter({
                       accountNumber: accNo,
                       status: { $ne: "pending" },
-                      month: { $lt: targetMonthLabel },
-                    },
+                      month: priorMonthCond,
+                    }),
                   },
                   { $group: { _id: null, total: { $sum: "$totalExpense" } } },
                 ])
                 .toArray(),
+              getAdvanceCashOutflowByFund(priorMonthCond, accNo),
             ]);
             fundOpening = round2(
-              (pIncAgg[0]?.total || 0) - (pExpAgg[0]?.total || 0),
+              (pIncAgg[0]?.total || 0) -
+                ((pExpAgg[0]?.total || 0) + (pAdvOut.byFund[accNo] || 0)),
             );
           }
         } else if (isSpecificYear) {
           const yearStart = `${targetMonthLabel}-01`;
           const yearEnd = `${targetMonthLabel}-12`;
           if (yearStart > anchorMonth) {
-            const [pIncAgg, pExpAgg] = await Promise.all([
+            const priorMonthCond = { $gte: anchorMonth, $lt: yearStart };
+            const [pIncAgg, pExpAgg, pAdvOut] = await Promise.all([
               financeIncomesCollection
                 .aggregate([
                   {
                     $match: {
                       accountNumber: accNo,
                       status: { $ne: "pending" },
-                      month: { $gte: anchorMonth, $lt: yearStart },
+                      month: priorMonthCond,
                     },
                   },
                   { $group: { _id: null, total: { $sum: "$totalIncome" } } },
@@ -1312,32 +1658,34 @@ function financeRoutes(collections, authHelpers = {}) {
               financeExpensesCollection
                 .aggregate([
                   {
-                    $match: {
+                    $match: buildDirectExpenseFilter({
                       accountNumber: accNo,
                       status: { $ne: "pending" },
-                      month: { $gte: anchorMonth, $lt: yearStart },
-                    },
+                      month: priorMonthCond,
+                    }),
                   },
                   { $group: { _id: null, total: { $sum: "$totalExpense" } } },
                 ])
                 .toArray(),
+              getAdvanceCashOutflowByFund(priorMonthCond, accNo),
             ]);
             fundOpening = round2(
               initialSeed +
                 (pIncAgg[0]?.total || 0) -
-                (pExpAgg[0]?.total || 0),
+                ((pExpAgg[0]?.total || 0) + (pAdvOut.byFund[accNo] || 0)),
             );
           } else if (yearEnd >= anchorMonth) {
             fundOpening = initialSeed;
           } else {
-            const [pIncAgg, pExpAgg] = await Promise.all([
+            const priorMonthCond = { $lt: yearStart };
+            const [pIncAgg, pExpAgg, pAdvOut] = await Promise.all([
               financeIncomesCollection
                 .aggregate([
                   {
                     $match: {
                       accountNumber: accNo,
                       status: { $ne: "pending" },
-                      month: { $lt: yearStart },
+                      month: priorMonthCond,
                     },
                   },
                   { $group: { _id: null, total: { $sum: "$totalIncome" } } },
@@ -1346,18 +1694,20 @@ function financeRoutes(collections, authHelpers = {}) {
               financeExpensesCollection
                 .aggregate([
                   {
-                    $match: {
+                    $match: buildDirectExpenseFilter({
                       accountNumber: accNo,
                       status: { $ne: "pending" },
-                      month: { $lt: yearStart },
-                    },
+                      month: priorMonthCond,
+                    }),
                   },
                   { $group: { _id: null, total: { $sum: "$totalExpense" } } },
                 ])
                 .toArray(),
+              getAdvanceCashOutflowByFund(priorMonthCond, accNo),
             ]);
             fundOpening = round2(
-              (pIncAgg[0]?.total || 0) - (pExpAgg[0]?.total || 0),
+              (pIncAgg[0]?.total || 0) -
+                ((pExpAgg[0]?.total || 0) + (pAdvOut.byFund[accNo] || 0)),
             );
           }
         } else {
@@ -1408,7 +1758,12 @@ function financeRoutes(collections, authHelpers = {}) {
         overallMatch.accountNumber = selectedAcc;
       }
 
-      const [overallIncomeAgg, overallExpenseAgg] = await Promise.all([
+      const [
+        overallIncomeAgg,
+        overallDirectExpenseAgg,
+        overallAdvanceOutflow,
+        activeAdvanceAgg,
+      ] = await Promise.all([
         financeIncomesCollection
           .aggregate([
             { $match: overallMatch },
@@ -1417,21 +1772,52 @@ function financeRoutes(collections, authHelpers = {}) {
           .toArray(),
         financeExpensesCollection
           .aggregate([
-            { $match: overallMatch },
+            { $match: buildDirectExpenseFilter(overallMatch) },
             { $group: { _id: null, total: { $sum: "$totalExpense" } } },
           ])
           .toArray(),
+        getAdvanceCashOutflowByFund(null, selectedAcc),
+        financeAdvancesCollection
+          ? financeAdvancesCollection
+              .aggregate([
+                {
+                  $match: {
+                    status: "active",
+                    ...(selectedAcc !== "all"
+                      ? { accountNumber: selectedAcc }
+                      : {}),
+                  },
+                },
+                {
+                  $group: {
+                    _id: null,
+                    totalAdvance: { $sum: "$advanceAmount" },
+                    totalAdjusted: { $sum: "$adjustedAmount" },
+                    totalRemaining: { $sum: "$remainingBalance" },
+                    count: { $sum: 1 },
+                  },
+                },
+              ])
+              .toArray()
+          : Promise.resolve([]),
       ]);
 
       const overallOpeningBalance = round2(
         targetFunds.reduce((sum, f) => sum + (f.openingBalance || 0), 0),
       );
       const overallIncome = round2(overallIncomeAgg[0]?.total || 0);
-      const overallExpense = round2(overallExpenseAgg[0]?.total || 0);
+      const overallExpense = round2(
+        (overallDirectExpenseAgg[0]?.total || 0) +
+          (overallAdvanceOutflow.total || 0),
+      );
       const overallUsableFund = round2(overallOpeningBalance + overallIncome);
       const overallBalance = round2(overallUsableFund - overallExpense);
+      const outstandingAdvancesTotal = round2(
+        activeAdvanceAgg[0]?.totalRemaining || 0,
+      );
+      const activeAdvancesCount = Number(activeAdvanceAgg[0]?.count || 0);
 
-      // ৭. খাত-ভিত্তিক আয়ের ও ব্যয়ের হিসাব
+      // ৭. খাত-ভিত্তিক আয়ের ও ব্যয়ের হিসাব (সকল অনুমোদিত ব্যয় ভাউচারসহ — অগ্রিম-সমন্বিত ভাউচারও অন্তর্ভুক্ত)
       const [incomeCategoryBreakdown, expenseCategoryBreakdown] =
         await Promise.all([
           financeIncomesCollection
@@ -1462,17 +1848,40 @@ function financeRoutes(collections, authHelpers = {}) {
             .toArray(),
         ]);
 
+      const categoryExpenseTotal = round2(
+        expenseCategoryBreakdown.reduce((sum, r) => sum + (r.total || 0), 0),
+      );
+
       // ৮. সক্রিয় মাসসমূহ (Active months list, 2026-10 সহ)
-      const [activeIncomeMonths, activeExpenseMonths] = await Promise.all([
+      const [
+        activeIncomeMonths,
+        activeExpenseMonths,
+        activeAdvanceIssueMonths,
+        activeAdvanceSettledMonths,
+      ] = await Promise.all([
         financeIncomesCollection.distinct("month", {
           status: { $ne: "pending" },
         }),
         financeExpensesCollection.distinct("month", {
           status: { $ne: "pending" },
         }),
+        financeAdvancesCollection
+          ? financeAdvancesCollection.distinct("issueMonth", {})
+          : Promise.resolve([]),
+        financeAdvancesCollection
+          ? financeAdvancesCollection.distinct("settledMonth", {
+              status: "settled",
+            })
+          : Promise.resolve([]),
       ]);
       const activeMonths = Array.from(
-        new Set(["2026-10", ...activeIncomeMonths, ...activeExpenseMonths]),
+        new Set([
+          "2026-10",
+          ...activeIncomeMonths,
+          ...activeExpenseMonths,
+          ...activeAdvanceIssueMonths,
+          ...activeAdvanceSettledMonths,
+        ]),
       )
         .filter(Boolean)
         .sort()
@@ -1488,6 +1897,10 @@ function financeRoutes(collections, authHelpers = {}) {
           totalUsableFund,
           availableBalance: totalUsableFund,
           totalExpense,
+          advanceNetCashOutflow: round2(periodAdvanceOutflow.total || 0),
+          categoryExpenseTotal,
+          outstandingAdvancesTotal,
+          activeAdvancesCount,
           netBalance,
           closingBalance: netBalance,
           overallOpeningBalance,
@@ -1562,6 +1975,7 @@ function financeRoutes(collections, authHelpers = {}) {
           } else {
             filter.$or = [
               { voucherNo: regex },
+              { advanceNo: regex },
               { receiverName: regex },
               { chequeNo: regex },
               { description: regex },
@@ -1701,6 +2115,10 @@ function financeRoutes(collections, authHelpers = {}) {
         type === "income"
           ? financeIncomesCollection
           : financeExpensesCollection;
+      const targetDoc =
+        type === "expense"
+          ? await collection.findOne({ _id: new ObjectId(id) })
+          : null;
       const result = await collection.updateOne(
         { _id: new ObjectId(id) },
         { $set: { status: "approved", updatedAt: new Date() } },
@@ -1710,6 +2128,10 @@ function financeRoutes(collections, authHelpers = {}) {
         return res
           .status(404)
           .json({ success: false, message: "লেনদেনটি পাওয়া যায়নি।" });
+      }
+
+      if (type === "expense" && targetDoc?.advanceId) {
+        await recalculateAdvanceTotals(targetDoc.advanceId);
       }
 
       res.json({
@@ -1749,12 +2171,21 @@ function financeRoutes(collections, authHelpers = {}) {
           ? financeIncomesCollection
           : financeExpensesCollection;
 
+      const existingDoc =
+        type === "expense"
+          ? await collection.findOne({ _id: new ObjectId(id) })
+          : null;
+
       const result = await collection.deleteOne({ _id: new ObjectId(id) });
 
       if (result.deletedCount === 0) {
         return res
           .status(404)
           .json({ success: false, message: "লেনদেনটি পাওয়া যায়নি।" });
+      }
+
+      if (type === "expense" && existingDoc?.advanceId) {
+        await recalculateAdvanceTotals(existingDoc.advanceId);
       }
 
       res.json({
@@ -1932,6 +2363,7 @@ function financeRoutes(collections, authHelpers = {}) {
         accountNumber,
         receiverName,
         advanceAmount,
+        advanceId,
         chequeNo,
         date,
         month,
@@ -1950,34 +2382,84 @@ function financeRoutes(collections, authHelpers = {}) {
       const totalExpense = round2(
         items.reduce((sum, item) => sum + (parseFloat(item.amount) || 0), 0),
       );
-      const parsedAdvance = round2(parseFloat(advanceAmount) || 0);
-      const balance = round2(parsedAdvance - totalExpense);
-      const fundAttribution = resolveFundAttribution(accountNumber, items);
 
-      const updateDoc = {
-        $set: {
-          voucherNo,
-          ...fundAttribution,
-          receiverName: receiverName || "N/A",
-          advanceAmount: parsedAdvance,
-          chequeNo: chequeNo || "",
-          date,
-          month,
-          items: items.map((item) => ({
-            head: item.head,
-            amount: round2(parseFloat(item.amount) || 0),
-            accountNumber: item.accountNumber || fundAttribution.accountNumber,
-            institutionName: item.institutionName || "",
-            shopName: item.shopName || "",
-            shopVoucher: item.shopVoucher || "",
-          })),
-          totalExpense,
-          balance,
-          description: description || "",
-          reimbursement: reimbursement || null,
-          updatedAt: new Date(),
-        },
+      const previousAdvanceId = existingExpense.advanceId
+        ? String(existingExpense.advanceId).trim()
+        : "";
+      const nextAdvanceId =
+        advanceId !== undefined
+          ? String(advanceId || "").trim()
+          : previousAdvanceId;
+
+      let linkedAdvance = null;
+      if (nextAdvanceId) {
+        if (!ObjectId.isValid(nextAdvanceId)) {
+          return res.status(400).json({
+            success: false,
+            message: "অকার্যকর অগ্রিম ভাউচার আইডি।",
+          });
+        }
+        linkedAdvance = await financeAdvancesCollection.findOne({
+          _id: new ObjectId(nextAdvanceId),
+        });
+        if (!linkedAdvance) {
+          return res.status(404).json({
+            success: false,
+            message: "নির্বাচিত অগ্রিম রেকর্ডটি পাওয়া যায়নি।",
+          });
+        }
+        if (
+          linkedAdvance.status === "settled" &&
+          nextAdvanceId !== previousAdvanceId
+        ) {
+          return res.status(400).json({
+            success: false,
+            message:
+              "ক্লোজ করা অগ্রিম হিসাবের সাথে নতুন করে ভাউচার যুক্ত করা যাবে না।",
+          });
+        }
+      }
+
+      const parsedAdvance = linkedAdvance
+        ? round2(linkedAdvance.advanceAmount || 0)
+        : round2(parseFloat(advanceAmount) || 0);
+      const balance = round2(parsedAdvance - totalExpense);
+      const effectiveAccountNumber =
+        linkedAdvance?.accountNumber || accountNumber;
+      const fundAttribution = resolveFundAttribution(
+        effectiveAccountNumber,
+        items,
+      );
+
+      const updateFields = {
+        voucherNo,
+        ...fundAttribution,
+        receiverName: receiverName || linkedAdvance?.recipientName || "N/A",
+        advanceAmount: parsedAdvance,
+        advanceId: linkedAdvance ? String(linkedAdvance._id) : null,
+        advanceNo: linkedAdvance ? linkedAdvance.advanceNo : null,
+        isAdvanceAdjustment: Boolean(linkedAdvance),
+        chequeNo: chequeNo || "",
+        date,
+        month,
+        items: items.map((item) => ({
+          head: item.head,
+          amount: round2(parseFloat(item.amount) || 0),
+          accountNumber: item.accountNumber || fundAttribution.accountNumber,
+          institutionName: item.institutionName || "",
+          shopName: item.shopName || "",
+          shopVoucher: item.shopVoucher || "",
+        })),
+        totalExpense,
+        balance,
+        description: description || "",
+        reimbursement: reimbursement || null,
+        updatedAt: new Date(),
       };
+
+      const updateDoc = linkedAdvance
+        ? { $set: updateFields }
+        : { $set: updateFields, $unset: { advanceSnapshot: "" } };
 
       const result = await financeExpensesCollection.updateOne(
         { _id: new ObjectId(id) },
@@ -1989,9 +2471,21 @@ function financeRoutes(collections, authHelpers = {}) {
           .json({ success: false, message: "ব্যয়ের তথ্য পাওয়া যায়নি।" });
       }
 
+      if (previousAdvanceId && previousAdvanceId !== nextAdvanceId) {
+        await recalculateAdvanceTotals(previousAdvanceId);
+      }
+      if (linkedAdvance) {
+        await recalculateAdvanceTotals(linkedAdvance._id);
+      }
+
+      const refreshedExpense = await financeExpensesCollection.findOne({
+        _id: new ObjectId(id),
+      });
+
       res.json({
         success: true,
         message: "ব্যয়ের তথ্য সফলভাবে আপডেট করা হয়েছে!",
+        data: refreshedExpense,
       });
     } catch (error) {
       console.error("Expense update error:", error);
@@ -2361,7 +2855,7 @@ function financeRoutes(collections, authHelpers = {}) {
       const baseMatch = { month: targetMonth, status: { $ne: "pending" } };
       if (selectedAcc !== "all") baseMatch.accountNumber = selectedAcc;
 
-      const [incomes, expenses, incomeByHead, expenseByHead] =
+      const [incomes, expenses, incomeByHead, expenseByHead, monthAdvanceOutflow] =
         await Promise.all([
           financeIncomesCollection
             .find(baseMatch)
@@ -2399,16 +2893,24 @@ function financeRoutes(collections, authHelpers = {}) {
               { $sort: { total: -1 } },
             ])
             .toArray(),
+          getAdvanceCashOutflowByFund(targetMonth, selectedAcc),
         ]);
 
       const totalIncome = round2(
-        incomes.reduce((acc, i) => acc + (Number(i.totalIncome) || 0), 0)
+        incomes.reduce((acc, i) => acc + (Number(i.totalIncome) || 0), 0),
       );
-      const totalExpense = round2(
-        expenses.reduce((acc, e) => acc + (Number(e.totalExpense) || 0), 0)
+      const directExpenseTotal = round2(
+        expenses
+          .filter((e) => !e.advanceId)
+          .reduce((acc, e) => acc + (Number(e.totalExpense) || 0), 0),
       );
+      const categoryExpenseTotal = round2(
+        expenses.reduce((acc, e) => acc + (Number(e.totalExpense) || 0), 0),
+      );
+      const advanceNetCashOutflow = round2(monthAdvanceOutflow.total || 0);
+      const totalExpense = round2(directExpenseTotal + advanceNetCashOutflow);
 
-      // Compute rolling opening balance across target funds
+      // Compute rolling opening balance across target funds (direct expenses + net advance cash flow)
       let openingBalance = 0;
       for (const fund of targetFunds) {
         const anchorMonth = fund.openingMonth || "2026-10";
@@ -2416,14 +2918,15 @@ function financeRoutes(collections, authHelpers = {}) {
         if (targetMonth >= anchorMonth) {
           let priorNet = 0;
           if (targetMonth > anchorMonth) {
-            const [pInc, pExp] = await Promise.all([
+            const priorMonthCond = { $gte: anchorMonth, $lt: targetMonth };
+            const [pInc, pExp, pAdvOut] = await Promise.all([
               financeIncomesCollection
                 .aggregate([
                   {
                     $match: {
                       accountNumber: fund.accountNumber,
                       status: { $ne: "pending" },
-                      month: { $gte: anchorMonth, $lt: targetMonth },
+                      month: priorMonthCond,
                     },
                   },
                   { $group: { _id: null, total: { $sum: "$totalIncome" } } },
@@ -2432,28 +2935,34 @@ function financeRoutes(collections, authHelpers = {}) {
               financeExpensesCollection
                 .aggregate([
                   {
-                    $match: {
+                    $match: buildDirectExpenseFilter({
                       accountNumber: fund.accountNumber,
                       status: { $ne: "pending" },
-                      month: { $gte: anchorMonth, $lt: targetMonth },
-                    },
+                      month: priorMonthCond,
+                    }),
                   },
                   { $group: { _id: null, total: { $sum: "$totalExpense" } } },
                 ])
                 .toArray(),
+              getAdvanceCashOutflowByFund(priorMonthCond, fund.accountNumber),
             ]);
-            priorNet = round2((pInc[0]?.total || 0) - (pExp[0]?.total || 0));
+            priorNet = round2(
+              (pInc[0]?.total || 0) -
+                ((pExp[0]?.total || 0) +
+                  (pAdvOut.byFund[fund.accountNumber] || 0)),
+            );
           }
           openingBalance = round2(openingBalance + seed + priorNet);
         } else {
-          const [pInc, pExp] = await Promise.all([
+          const priorMonthCond = { $lt: targetMonth };
+          const [pInc, pExp, pAdvOut] = await Promise.all([
             financeIncomesCollection
               .aggregate([
                 {
                   $match: {
                     accountNumber: fund.accountNumber,
                     status: { $ne: "pending" },
-                    month: { $lt: targetMonth },
+                    month: priorMonthCond,
                   },
                 },
                 { $group: { _id: null, total: { $sum: "$totalIncome" } } },
@@ -2462,18 +2971,22 @@ function financeRoutes(collections, authHelpers = {}) {
             financeExpensesCollection
               .aggregate([
                 {
-                  $match: {
+                  $match: buildDirectExpenseFilter({
                     accountNumber: fund.accountNumber,
                     status: { $ne: "pending" },
-                    month: { $lt: targetMonth },
-                  },
+                    month: priorMonthCond,
+                  }),
                 },
                 { $group: { _id: null, total: { $sum: "$totalExpense" } } },
               ])
               .toArray(),
+            getAdvanceCashOutflowByFund(priorMonthCond, fund.accountNumber),
           ]);
           openingBalance = round2(
-            openingBalance + (pInc[0]?.total || 0) - (pExp[0]?.total || 0)
+            openingBalance +
+              (pInc[0]?.total || 0) -
+              ((pExp[0]?.total || 0) +
+                (pAdvOut.byFund[fund.accountNumber] || 0)),
           );
         }
       }
@@ -2490,6 +3003,9 @@ function financeRoutes(collections, authHelpers = {}) {
           totalIncome,
           usableFund,
           totalExpense,
+          directExpenseTotal,
+          advanceNetCashOutflow,
+          categoryExpenseTotal,
           closingBalance,
           incomeCount: incomes.length,
           expenseCount: expenses.length,
@@ -2506,6 +3022,303 @@ function financeRoutes(collections, authHelpers = {}) {
         success: false,
         message: "মাসিক হিসাব রিপোর্ট প্রস্তুত করতে সমস্যা হয়েছে।",
         error: error.message,
+      });
+    }
+  });
+
+  /**
+   * ৮.১. অগ্রিম (Advances) তালিকা ও সংযুক্ত ব্যয় ভাউচার পাওয়ার API
+   * Endpoint: GET /api/finance/advances?status=active|settled|all&search=&accountNumber=
+   */
+  router.get("/api/finance/advances", async (req, res) => {
+    try {
+      if (!financeAdvancesCollection) {
+        return res.json({ success: true, data: [], summary: {} });
+      }
+
+      const statusParam = String(req.query.status || "all").trim().toLowerCase();
+      const rawSearch = String(req.query.search || "").trim();
+      const accountNumber = String(req.query.accountNumber || "").trim();
+
+      const filter = {};
+      if (statusParam === "active" || statusParam === "settled") {
+        filter.status = statusParam;
+      }
+      if (accountNumber && accountNumber !== "all") {
+        filter.accountNumber = accountNumber;
+      }
+      if (rawSearch) {
+        const escaped = rawSearch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const regex = { $regex: escaped, $options: "i" };
+        filter.$or = [
+          { advanceNo: regex },
+          { recipientName: regex },
+          { recipientRole: regex },
+          { phone: regex },
+          { purpose: regex },
+          { fundNameBn: regex },
+          { accountNumber: regex },
+        ];
+      }
+
+      const advances = await financeAdvancesCollection
+        .find(filter)
+        .sort({ issueDate: -1, createdAt: -1 })
+        .toArray();
+
+      const advanceIds = advances.map((a) => String(a._id));
+      const allLinkedVouchers =
+        advanceIds.length > 0
+          ? await financeExpensesCollection
+              .find({
+                advanceId: { $in: advanceIds },
+                status: { $ne: "rejected" },
+              })
+              .sort({ date: 1, createdAt: 1, _id: 1 })
+              .toArray()
+          : [];
+
+      const vouchersByAdvance = new Map();
+      for (const v of allLinkedVouchers) {
+        const key = String(v.advanceId);
+        if (!vouchersByAdvance.has(key)) vouchersByAdvance.set(key, []);
+        vouchersByAdvance.get(key).push(v);
+      }
+
+      const enriched = advances.map((adv) => {
+        const linkedVouchers = vouchersByAdvance.get(String(adv._id)) || [];
+        return {
+          ...adv,
+          linkedVoucherCount: linkedVouchers.length,
+          linkedVouchers,
+        };
+      });
+
+      const activeList = enriched.filter((a) => a.status === "active");
+      const settledList = enriched.filter((a) => a.status === "settled");
+
+      res.status(200).json({
+        success: true,
+        data: enriched,
+        summary: {
+          totalCount: enriched.length,
+          activeCount: activeList.length,
+          settledCount: settledList.length,
+          totalActiveAdvance: round2(
+            activeList.reduce((s, a) => s + (Number(a.advanceAmount) || 0), 0),
+          ),
+          totalActiveAdjusted: round2(
+            activeList.reduce((s, a) => s + (Number(a.adjustedAmount) || 0), 0),
+          ),
+          totalActiveRemaining: round2(
+            activeList.reduce(
+              (s, a) => s + (Number(a.remainingBalance) || 0),
+              0,
+            ),
+          ),
+        },
+      });
+    } catch (error) {
+      console.error("Finance advances list error:", error);
+      res.status(500).json({
+        success: false,
+        message: "সার্ভার থেকে অগ্রিম হিসাবের তালিকা আনতে সমস্যা হয়েছে।",
+      });
+    }
+  });
+
+  /**
+   * ৮.২. নতুন অগ্রিম (Advance) প্রদান ও ইউনিক ADB-ddmmyy001 ভাউচার তৈরির API
+   * Endpoint: POST /api/finance/advances
+   */
+  router.post("/api/finance/advances", async (req, res) => {
+    try {
+      const {
+        recipientName,
+        recipientRole,
+        phone,
+        accountNumber,
+        purpose,
+        issueDate,
+        paymentMethod,
+        advanceAmount,
+        notes,
+      } = req.body;
+
+      const cleanRecipient = String(recipientName || "").trim();
+      const parsedAmount = round2(parseFloat(advanceAmount) || 0);
+      const cleanIssueDate =
+        typeof issueDate === "string" &&
+        /^\d{4}-\d{2}-\d{2}$/.test(issueDate.trim())
+          ? issueDate.trim()
+          : getTodayDhakaDateStr();
+
+      if (!cleanRecipient) {
+        return res.status(400).json({
+          success: false,
+          message: "অগ্রিম প্রাপকের নাম প্রদান করা আবশ্যক।",
+        });
+      }
+      if (parsedAmount <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: "অগ্রিম প্রদানের পরিমাণ শূন্যের চেয়ে বেশি হতে হবে।",
+        });
+      }
+
+      const fundAttribution = resolveFundAttribution(accountNumber, []);
+      const issueMonth = cleanIssueDate.slice(0, 7);
+
+      let insertedAdvance = null;
+      let lastErr = null;
+      for (let retry = 0; retry < 3; retry++) {
+        try {
+          const advanceNo = await generateAdvanceNo(cleanIssueDate);
+          const doc = {
+            advanceNo,
+            recipientName: cleanRecipient,
+            recipientRole: String(recipientRole || "").trim(),
+            phone: String(phone || "").trim(),
+            ...fundAttribution,
+            purpose: String(purpose || "").trim(),
+            issueDate: cleanIssueDate,
+            issueMonth,
+            paymentMethod: String(paymentMethod || "Cash").trim(),
+            advanceAmount: parsedAmount,
+            adjustedAmount: 0,
+            returnedAmount: 0,
+            extraPaidAmount: 0,
+            remainingBalance: parsedAmount,
+            linkedVoucherCount: 0,
+            status: "active",
+            notes: String(notes || "").trim(),
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          };
+          const result = await financeAdvancesCollection.insertOne(doc);
+          insertedAdvance = {
+            ...doc,
+            _id: result.insertedId,
+            linkedVouchers: [],
+          };
+          break;
+        } catch (err) {
+          if (err?.code === 11000) {
+            lastErr = err;
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      if (!insertedAdvance) {
+        throw lastErr || new Error("অগ্রিম ভাউচার সংরক্ষণে ব্যর্থ।");
+      }
+
+      res.status(201).json({
+        success: true,
+        message: `অগ্রিম ভাউচার (${insertedAdvance.advanceNo}) সফলভাবে ইস্যু করা হয়েছে!`,
+        insertedId: insertedAdvance._id,
+        data: insertedAdvance,
+      });
+    } catch (error) {
+      console.error("Create finance advance error:", error);
+      res.status(500).json({
+        success: false,
+        message: "অগ্রিম প্রদান সংরক্ষণ করতে সার্ভার ত্রুটি হয়েছে।",
+      });
+    }
+  });
+
+  /**
+   * ৮.৩. অগ্রিম চূড়ান্ত সমন্বয় ও ক্লোজ করার API
+   * Endpoint: POST /api/finance/advances/:id/settle
+   */
+  router.post("/api/finance/advances/:id/settle", async (req, res) => {
+    try {
+      const { id } = req.params;
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "অকার্যকর অগ্রিম আইডি।",
+        });
+      }
+
+      const refreshed = await recalculateAdvanceTotals(id);
+      if (!refreshed) {
+        return res.status(404).json({
+          success: false,
+          message: "অগ্রিম রেকর্ডটি পাওয়া যায়নি।",
+        });
+      }
+
+      if (refreshed.status === "settled") {
+        return res.status(400).json({
+          success: false,
+          message: "এই অগ্রিম হিসাবটি ইতিমধ্যে সমন্বয় ও ক্লোজ করা হয়েছে।",
+        });
+      }
+
+      const totalAdvance = round2(refreshed.advanceAmount || 0);
+      const adjustedAmount = round2(refreshed.adjustedAmount || 0);
+      const rawDiff = round2(totalAdvance - adjustedAmount);
+
+      let returnedAmount = 0;
+      let extraPaidAmount = 0;
+      let settlementType = "exact_match";
+
+      if (rawDiff > 0) {
+        returnedAmount = rawDiff;
+        settlementType = "cash_returned";
+      } else if (rawDiff < 0) {
+        extraPaidAmount = round2(Math.abs(rawDiff));
+        settlementType = "extra_reimbursed";
+      }
+
+      const cleanSettledDate =
+        typeof req.body?.settledDate === "string" &&
+        /^\d{4}-\d{2}-\d{2}$/.test(req.body.settledDate.trim())
+          ? req.body.settledDate.trim()
+          : getTodayDhakaDateStr();
+      const settledMonth = cleanSettledDate.slice(0, 7);
+      const settlementNote = String(req.body?.settlementNote || "").trim();
+
+      await financeAdvancesCollection.updateOne(
+        { _id: new ObjectId(id) },
+        {
+          $set: {
+            status: "settled",
+            adjustedAmount,
+            returnedAmount,
+            extraPaidAmount,
+            remainingBalance: 0,
+            settlementType,
+            settledDate: cleanSettledDate,
+            settledMonth,
+            settlementNote,
+            settledAt: new Date(),
+            updatedAt: new Date(),
+          },
+        },
+      );
+
+      const finalAdvance = await financeAdvancesCollection.findOne({
+        _id: new ObjectId(id),
+      });
+
+      res.status(200).json({
+        success: true,
+        message: `অগ্রিম (${finalAdvance.advanceNo}) সফলভাবে চূড়ান্ত সমন্বয় ও ক্লোজ করা হয়েছে!`,
+        data: {
+          ...finalAdvance,
+          linkedVouchers: refreshed.linkedVouchers || [],
+        },
+      });
+    } catch (error) {
+      console.error("Settle finance advance error:", error);
+      res.status(500).json({
+        success: false,
+        message: "অগ্রিম সমন্বয় ও ক্লোজ করতে সার্ভার ত্রুটি হয়েছে।",
       });
     }
   });
