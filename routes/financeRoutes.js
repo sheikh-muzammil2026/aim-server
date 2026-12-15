@@ -1,12 +1,48 @@
 const express = require("express");
 const { ObjectId } = require("mongodb");
-const { requireAdmin } = require("../middleware/authMiddleware");
+const {
+  requireAdmin,
+  requireRolesOrPermissions,
+} = require("../middleware/authMiddleware");
 const institutionConfig = require("../config/institutionConfig");
+const {
+  getDaysInMonth,
+  getDhakaTime,
+  getTeacherCategory,
+  isWeeklyOffDay,
+  getActiveShiftIdsForDate,
+  RESIDENTIAL_ATTENDANCE_RULES,
+  HIFZ_ATTENDANCE_RULES,
+} = require("../utils/attendanceConfig");
+const { getOffDaysMapForMonth } = require("../utils/offDayHelpers");
+const {
+  hasCheckedInOnRecord,
+  isLeaveRecord,
+  formatDhakaTimeCompact,
+} = require("../utils/teacherAttendanceService");
 
 function financeRoutes(collections, authHelpers = {}) {
   const router = express.Router();
   const { getAuthUser, isAdminUser } = authHelpers;
-  const adminOnly = requireAdmin(getAuthUser || (async () => null));
+  const resolveAuthUser = getAuthUser || (async () => null);
+  const adminOnly = requireAdmin(resolveAuthUser);
+  const pendingVouchersGuard = requireRolesOrPermissions(resolveAuthUser, {
+    roles: [],
+    permissions: ["finance_pending_vouchers"],
+  });
+  const salaryDeductionGuard = requireRolesOrPermissions(resolveAuthUser, {
+    roles: [],
+    permissions: ["finance_salary_deduction"],
+  });
+  const hasPendingVouchersAccess = (user) => {
+    if (!user) return false;
+    if (isAdminUser && isAdminUser(user)) return true;
+    const perms = Array.isArray(user.permissions)
+      ? user.permissions.map((p) => String(p).toLowerCase())
+      : [];
+    return perms.includes("finance_pending_vouchers");
+  };
+
   const {
     countersCollection,
     fundsCollection,
@@ -15,6 +51,11 @@ function financeRoutes(collections, authHelpers = {}) {
     financeAdvancesCollection,
     financeCategoriesCollection,
     studentsCollection,
+    teachersCollection,
+    usersCollection,
+    teacherAttendanceCollection,
+    teacherLeavesCollection,
+    offDaysCollection,
   } = collections;
 
   // প্রাথমিক ফান্ড ও প্রারম্ভিক ব্যালেন্স কনফিগারেশন (কার্যকরী তারিখ: ২০২৬-১০-০১)
@@ -2092,10 +2133,10 @@ function financeRoutes(collections, authHelpers = {}) {
   });
 
   /**
-   * ৪.৫. ট্রানজেকশন অনুমোদন করার API (শুধুমাত্র অ্যাডমিন)
+   * ৪.৫. ট্রানজেকশন অনুমোদন করার API (অ্যাডমিন বা finance_pending_vouchers পারমিশনধারী)
    * Endpoint: PUT /api/finance/approve
    */
-  router.put("/api/finance/approve", adminOnly, async (req, res) => {
+  router.put("/api/finance/approve", pendingVouchersGuard, async (req, res) => {
     try {
       const { id, type } = req.body;
       if (!id || !type) {
@@ -2147,10 +2188,10 @@ function financeRoutes(collections, authHelpers = {}) {
   });
 
   /**
-   * ৪.৬ ট্রানজেকশন ডিলিট করার API (শুধুমাত্র অ্যাডমিন)
+   * ৪.৬ ট্রানজেকশন ডিলিট করার API (অ্যাডমিন বা finance_pending_vouchers পারমিশনধারী)
    * Endpoint: DELETE /api/finance/delete
    */
-  router.delete("/api/finance/delete", adminOnly, async (req, res) => {
+  router.delete("/api/finance/delete", pendingVouchersGuard, async (req, res) => {
     try {
       const { id, type } = req.body;
       if (!id || !type) {
@@ -2224,11 +2265,11 @@ function financeRoutes(collections, authHelpers = {}) {
 
       if (existingIncome.status === "pending") {
         const authUser = getAuthUser ? await getAuthUser(req) : null;
-        if (!isAdminUser || !isAdminUser(authUser)) {
+        if (!hasPendingVouchersAccess(authUser)) {
           return res.status(403).json({
             success: false,
             message:
-              "পেন্ডিং ভাউচার/রসিদ এডিট করার অনুমতি শুধুমাত্র অ্যাডমিনদের রয়েছে।",
+              "পেন্ডিং ভাউচার/রসিদ এডিট করার অনুমতি শুধুমাত্র অ্যাডমিন বা অনুমোদিত ব্যবহারকারীর রয়েছে।",
           });
         }
       }
@@ -2349,11 +2390,11 @@ function financeRoutes(collections, authHelpers = {}) {
 
       if (existingExpense.status === "pending") {
         const authUser = getAuthUser ? await getAuthUser(req) : null;
-        if (!isAdminUser || !isAdminUser(authUser)) {
+        if (!hasPendingVouchersAccess(authUser)) {
           return res.status(403).json({
             success: false,
             message:
-              "পেন্ডিং ভাউচার এডিট করার অনুমতি শুধুমাত্র অ্যাডমিনদের রয়েছে।",
+              "পেন্ডিং ভাউচার এডিট করার অনুমতি শুধুমাত্র অ্যাডমিন বা অনুমোদিত ব্যবহারকারীর রয়েছে।",
           });
         }
       }
@@ -3322,6 +3363,576 @@ function financeRoutes(collections, authHelpers = {}) {
       });
     }
   });
+
+  /**
+   * ৯.১. পেন্ডিং ভাউচার / রসিদ তালিকা পাওয়ার আলাদা সুরক্ষিত API
+   * (অ্যাডমিন বা finance_pending_vouchers পারমিশনধারী)
+   * Endpoint: GET /api/finance/pending-vouchers?type=all|income|expense&search=
+   */
+  router.get(
+    "/api/finance/pending-vouchers",
+    pendingVouchersGuard,
+    async (req, res) => {
+      try {
+        const type = String(req.query.type || "all").trim().toLowerCase();
+        const rawSearch = String(req.query.search || "").trim();
+        const escaped = rawSearch
+          ? rawSearch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+          : "";
+        const regex = escaped ? { $regex: escaped, $options: "i" } : null;
+
+        const incomeFilter = { status: "pending" };
+        const expenseFilter = { status: "pending" };
+
+        if (regex) {
+          incomeFilter.$or = [
+            { receiptNo: regex },
+            { payerName: regex },
+            { description: regex },
+            { "items.head": regex },
+            { fundNameBn: regex },
+          ];
+          expenseFilter.$or = [
+            { voucherNo: regex },
+            { advanceNo: regex },
+            { receiverName: regex },
+            { chequeNo: regex },
+            { description: regex },
+            { "items.head": regex },
+            { fundNameBn: regex },
+          ];
+        }
+
+        const [incomes, expenses] = await Promise.all([
+          type === "expense"
+            ? Promise.resolve([])
+            : financeIncomesCollection
+                .find(incomeFilter)
+                .sort({ date: -1, createdAt: -1 })
+                .limit(1000)
+                .toArray(),
+          type === "income"
+            ? Promise.resolve([])
+            : financeExpensesCollection
+                .find(expenseFilter)
+                .sort({ date: -1, createdAt: -1 })
+                .limit(1000)
+                .toArray(),
+        ]);
+
+        const normalizeTx = (tx, txType) => {
+          const sanitizedItems = Array.isArray(tx.items)
+            ? tx.items.map((it) => ({ ...it, head: sanitizeFeeHead(it.head) }))
+            : [];
+          const baseTx = {
+            ...tx,
+            items: sanitizedItems,
+            description: sanitizeFeeHead(tx.description || ""),
+            type: txType,
+          };
+          if (baseTx.accountNumber && baseTx.fundName) return baseTx;
+          return {
+            ...baseTx,
+            ...resolveFundAttribution(baseTx.accountNumber, sanitizedItems),
+          };
+        };
+
+        const merged = [
+          ...incomes.map((i) => normalizeTx(i, "income")),
+          ...expenses.map((e) => normalizeTx(e, "expense")),
+        ].sort((a, b) => {
+          const dateDiff = String(b.date || "").localeCompare(
+            String(a.date || ""),
+          );
+          if (dateDiff !== 0) return dateDiff;
+          return (
+            new Date(b.createdAt || 0).getTime() -
+            new Date(a.createdAt || 0).getTime()
+          );
+        });
+
+        res.status(200).json({
+          success: true,
+          totalCount: merged.length,
+          incomeCount: incomes.length,
+          expenseCount: expenses.length,
+          data: merged,
+        });
+      } catch (error) {
+        console.error("GET /api/finance/pending-vouchers error:", error);
+        res.status(500).json({
+          success: false,
+          message: "পেন্ডিং ভাউচারের তালিকা আনতে সার্ভার ত্রুটি হয়েছে।",
+        });
+      }
+    },
+  );
+
+  /**
+   * ৯.২. হাজিরা ভিত্তিক শিক্ষকদের বেতন কর্তনযোগ্য দিন (Salary Deduction Days Only — NO Currency/Taka)
+   * (অ্যাডমিন বা finance_salary_deduction পারমিশনধারী)
+   * Endpoint: GET /api/finance/salary-deduction?month=MM&year=YYYY&type=all|residential|non-residential|hifz&search=
+   */
+  router.get(
+    "/api/finance/salary-deduction",
+    salaryDeductionGuard,
+    async (req, res) => {
+      try {
+        const dhakaNow = getDhakaTime();
+        const yearNum =
+          parseInt(String(req.query.year || "").trim(), 10) || dhakaNow.year;
+        const monthNum =
+          parseInt(String(req.query.month || "").trim(), 10) || dhakaNow.month;
+        const safeMonth = Math.min(12, Math.max(1, monthNum));
+        const monthStr = `${yearNum}-${String(safeMonth).padStart(2, "0")}`;
+        const daysInMonth = getDaysInMonth(yearNum, safeMonth);
+        const todayStr = dhakaNow.dateStr;
+
+        const typeFilter = String(req.query.type || "all")
+          .trim()
+          .toLowerCase();
+        const searchQ = String(req.query.search || "").trim().toLowerCase();
+
+        const normalizeTeacherDesignation = (raw = "") => {
+          const d = String(raw || "").trim();
+          const lower = d.toLowerCase();
+          if (lower === "residential_teacher") return "আবাসিক শিক্ষক";
+          if (lower === "hifz_teacher") return "হিফজ শিক্ষক";
+          if (
+            lower === "teacher" ||
+            lower === "admin" ||
+            lower === "superadmin"
+          ) {
+            return "অনাবাসিক শিক্ষক";
+          }
+          return d || "শিক্ষক";
+        };
+
+        const formatTeacherId = (idx, doc) => {
+          const customId = String(doc?.teacherId || doc?.idNo || "").trim();
+          if (customId && !/^[a-f\d]{24}$/i.test(customId)) return customId;
+          return `${institutionConfig.name.short}-T-${String(idx + 1).padStart(3, "0")}`;
+        };
+
+        const [
+          teachersProfiles,
+          teacherUsers,
+          offDaysMap,
+          attendanceLogs,
+          leaveRecords,
+        ] = await Promise.all([
+          teachersCollection
+            ? teachersCollection
+                .find({})
+                .sort({ order: 1, priority: 1, createdAt: 1 })
+                .toArray()
+                .catch(() => [])
+            : Promise.resolve([]),
+          usersCollection
+            ? usersCollection
+                .find({
+                  $or: [
+                    { role: { $regex: /(teacher|residential|hifz|admin)/i } },
+                    { permissions: "teacher" },
+                  ],
+                })
+                .sort({ order: 1, priority: 1, createdAt: 1 })
+                .toArray()
+                .catch(() => [])
+            : Promise.resolve([]),
+          offDaysCollection
+            ? getOffDaysMapForMonth(offDaysCollection, monthStr)
+            : Promise.resolve(new Map()),
+          teacherAttendanceCollection
+            ? teacherAttendanceCollection
+                .find({ date: { $regex: `^${monthStr}-` } })
+                .toArray()
+                .catch(() => [])
+            : Promise.resolve([]),
+          teacherLeavesCollection
+            ? teacherLeavesCollection
+                .find({
+                  $or: [
+                    { dates: { $regex: `^${monthStr}-` } },
+                    { unapprovedDates: { $regex: `^${monthStr}-` } },
+                    { resolvedDates: { $regex: `^${monthStr}-` } },
+                  ],
+                })
+                .toArray()
+                .catch(() => [])
+            : Promise.resolve([]),
+        ]);
+
+        // Unified teacher catalog (matching teacherRoutes.js)
+        const unifiedTeachers = [];
+        const seenEmails = new Set();
+
+        teachersProfiles.forEach((t, idx) => {
+          const emailLower = String(t.email || "").trim().toLowerCase();
+          if (emailLower) seenEmails.add(emailLower);
+          const normDesig = normalizeTeacherDesignation(t.designation);
+          unifiedTeachers.push({
+            mongoId: t._id ? t._id.toString() : `teacher-${idx + 1}`,
+            teacherId: formatTeacherId(idx, t),
+            teacherName: t.fullName || t.name || "নাম পাওয়া যায়নি",
+            teacherEmail: t.email || "",
+            designation: normDesig,
+            category: getTeacherCategory(normDesig),
+          });
+        });
+
+        teacherUsers.forEach((u) => {
+          const emailLower = String(u.email || "").trim().toLowerCase();
+          if (emailLower && !seenEmails.has(emailLower)) {
+            seenEmails.add(emailLower);
+            const idx = unifiedTeachers.length;
+            const normDesig = normalizeTeacherDesignation(
+              u.designation || u.role,
+            );
+            unifiedTeachers.push({
+              mongoId: u._id ? u._id.toString() : `teacher-u-${idx + 1}`,
+              teacherId: formatTeacherId(idx, u),
+              teacherName:
+                u.name ||
+                u.fullName ||
+                emailLower.split("@")[0] ||
+                "নাম পাওয়া যায়নি",
+              teacherEmail: u.email || "",
+              designation: normDesig,
+              category: getTeacherCategory(normDesig),
+            });
+          }
+        });
+
+        // Index attendance logs and leave metadata by email + date
+        const logsByEmailDate = new Map();
+        for (const log of attendanceLogs) {
+          const emailLower = String(log.teacherEmail || "").trim().toLowerCase();
+          if (!emailLower || !log.date) continue;
+          if (!logsByEmailDate.has(emailLower)) {
+            logsByEmailDate.set(emailLower, new Map());
+          }
+          logsByEmailDate.get(emailLower).set(log.date, log);
+        }
+
+        const leaveByEmailDate = new Map();
+        for (const lv of leaveRecords) {
+          const emailLower = String(lv.teacherEmail || "").trim().toLowerCase();
+          if (!emailLower) continue;
+          if (!leaveByEmailDate.has(emailLower)) {
+            leaveByEmailDate.set(emailLower, new Map());
+          }
+          const tMap = leaveByEmailDate.get(emailLower);
+          for (const d of Array.isArray(lv.dates) ? lv.dates : []) {
+            if (d.startsWith(monthStr)) {
+              tMap.set(d, {
+                status: "LEAVE",
+                applicationNo: lv.applicationNo || "",
+                remarks: lv.remarks || "",
+              });
+            }
+          }
+          for (const d of Array.isArray(lv.unapprovedDates)
+            ? lv.unapprovedDates
+            : []) {
+            if (d.startsWith(monthStr) && !tMap.has(d)) {
+              tMap.set(d, {
+                status: "ABSENT",
+                applicationNo: lv.applicationNo || "",
+                remarks: lv.remarks || "",
+              });
+            }
+          }
+        }
+
+        const results = [];
+
+        for (const teacher of unifiedTeachers) {
+          const category = teacher.category || "regular"; // "residential" | "hifz" | "regular"
+          const categoryKey =
+            category === "residential"
+              ? "residential"
+              : category === "hifz"
+                ? "hifz"
+                : "non-residential";
+          const categoryLabelBn =
+            category === "residential"
+              ? "আবাসিক"
+              : category === "hifz"
+                ? "হিফজ"
+                : "অনাবাসিক";
+
+          if (typeFilter !== "all" && typeFilter !== categoryKey) {
+            continue;
+          }
+
+          if (searchQ) {
+            const hay = `${teacher.teacherName} ${teacher.teacherId} ${teacher.designation} ${teacher.teacherEmail}`.toLowerCase();
+            if (!hay.includes(searchQ)) continue;
+          }
+
+          const emailLower = String(teacher.teacherEmail || "")
+            .trim()
+            .toLowerCase();
+          const tLogs = logsByEmailDate.get(emailLower) || new Map();
+          const tLeaves = leaveByEmailDate.get(emailLower) || new Map();
+
+          let totalOfficeDays = 0;
+          let approvedLeaveDays = 0;
+          let unapprovedAbsentDays = 0;
+          let shiftAbsenceDays = 0;
+          let lateDays = 0;
+          const auditLog = [];
+
+          for (let dayNum = 1; dayNum <= daysInMonth; dayNum++) {
+            const dateStr = `${monthStr}-${String(dayNum).padStart(2, "0")}`;
+            if (dateStr > todayStr) continue; // Do not evaluate future dates
+
+            const instOffDay = offDaysMap.get(dateStr) || null;
+            const weeklyOff = isWeeklyOffDay(category, dateStr);
+            if (instOffDay || weeklyOff) continue;
+
+            totalOfficeDays++;
+
+            const log = tLogs.get(dateStr) || null;
+            const leaveMeta = tLeaves.get(dateStr) || null;
+            const checkedInAny = hasCheckedInOnRecord(log);
+            const isApprovedLeave =
+              !checkedInAny &&
+              (isLeaveRecord(log) ||
+                (leaveMeta && leaveMeta.status === "LEAVE"));
+
+            if (isApprovedLeave) {
+              approvedLeaveDays++;
+              auditLog.push({
+                date: dateStr,
+                status: "LEAVE",
+                statusLabelBn: "অনুমোদিত ছুটি",
+                reason:
+                  log?.leaveApplicationNo || leaveMeta?.applicationNo
+                    ? `আবেদন নং: ${log?.leaveApplicationNo || leaveMeta?.applicationNo}`
+                    : "অনুমোদিত ছুটি",
+                deductionDays: 0,
+              });
+              continue;
+            }
+
+            if (category === "residential") {
+              // Residential Teacher Rule:
+              // - 3 sessions/day (2 active sessions on Friday)
+              // - Absent in 2 or more sessions on an office day without approved leave = 1 full absent day (1 deduction day)
+              const activeShifts = getActiveShiftIdsForDate(
+                "residential",
+                dateStr,
+              );
+              const shiftMap = log?.shifts || {};
+              const hasShiftData =
+                log?.shifts &&
+                typeof log.shifts === "object" &&
+                Object.keys(log.shifts).length > 0;
+
+              let presentShiftsCount = 0;
+              let missedShiftsCount = 0;
+              let lateShifts = [];
+              const shiftSummary = [];
+
+              if (hasShiftData) {
+                for (const sKey of activeShifts) {
+                  const sLog = shiftMap[sKey] || null;
+                  const sName =
+                    RESIDENTIAL_ATTENDANCE_RULES[sKey]?.name || sKey;
+                  if (sLog && sLog.checkInTime) {
+                    presentShiftsCount++;
+                    const isShiftLate = sLog.checkInStatus === "Late";
+                    if (isShiftLate) lateShifts.push(sName);
+                    shiftSummary.push({
+                      shiftId: sKey,
+                      name: sName,
+                      status: isShiftLate ? "LATE" : "PRESENT",
+                      time: formatDhakaTimeCompact(sLog.checkInTime),
+                    });
+                  } else {
+                    missedShiftsCount++;
+                    shiftSummary.push({
+                      shiftId: sKey,
+                      name: sName,
+                      status: "ABSENT",
+                      time: "",
+                    });
+                  }
+                }
+              } else if (log && log.checkInTime) {
+                // Legacy single check-in fallback
+                presentShiftsCount = activeShifts.length;
+                missedShiftsCount = 0;
+                if (log.checkInStatus === "Late") {
+                  lateShifts.push("উপস্থিতি");
+                }
+              } else {
+                presentShiftsCount = 0;
+                missedShiftsCount = activeShifts.length;
+                for (const sKey of activeShifts) {
+                  shiftSummary.push({
+                    shiftId: sKey,
+                    name: RESIDENTIAL_ATTENDANCE_RULES[sKey]?.name || sKey,
+                    status: "ABSENT",
+                    time: "",
+                  });
+                }
+              }
+
+              if (presentShiftsCount === 0 || missedShiftsCount >= 2) {
+                unapprovedAbsentDays++;
+                if (presentShiftsCount > 0) shiftAbsenceDays++;
+                auditLog.push({
+                  date: dateStr,
+                  status: presentShiftsCount === 0 ? "ABSENT" : "SHIFT_ABSENT",
+                  statusLabelBn:
+                    presentShiftsCount === 0
+                      ? "পূর্ণ দিন অনুপস্থিত"
+                      : `${activeShifts.length} বেলার মধ্যে ${missedShiftsCount} বেলা অনুপস্থিত`,
+                  reason:
+                    presentShiftsCount === 0
+                      ? "অনুমোদিত ছুটি ব্যতীত পূর্ণ দিন অনুপস্থিতি (১ দিন কর্তন)"
+                      : `আবাসিক ৩-বেলা নিয়ম: ${missedShiftsCount} সেশনে অনুপস্থিতি (১ দিন কর্তন)`,
+                  deductionDays: 1,
+                  shifts: shiftSummary,
+                });
+              } else if (lateShifts.length > 0) {
+                lateDays++;
+                auditLog.push({
+                  date: dateStr,
+                  status: "LATE",
+                  statusLabelBn: "বিলম্বে উপস্থিতি",
+                  reason: `বিলম্ব শিফট: ${lateShifts.join(", ")}`,
+                  deductionDays: 0,
+                  shifts: shiftSummary,
+                });
+              }
+            } else {
+              // Non-Residential & Hifz Teachers Rule:
+              // - 1 unapproved absent office day = 1 day deduction
+              // - Every 3 late days = 1 day deduction
+              if (!checkedInAny) {
+                unapprovedAbsentDays++;
+                auditLog.push({
+                  date: dateStr,
+                  status: "ABSENT",
+                  statusLabelBn: "অননুমোদিত অনুপস্থিতি",
+                  reason:
+                    log?.leaveApplicationNo || leaveMeta?.applicationNo
+                      ? `অননুমোদিত অনুপস্থিতি (আবেদন: ${log?.leaveApplicationNo || leaveMeta?.applicationNo})`
+                      : "অনুমোদিত ছুটি ব্যতীত অনুপস্থিতি (১ দিন কর্তন)",
+                  deductionDays: 1,
+                });
+              } else {
+                let isLateDay = false;
+                let lateDetail = "";
+
+                if (category === "hifz" && log?.shifts) {
+                  const activeShifts = getActiveShiftIdsForDate("hifz", dateStr);
+                  const lateShiftNames = activeShifts
+                    .filter((sKey) => log.shifts?.[sKey]?.checkInStatus === "Late")
+                    .map((sKey) => HIFZ_ATTENDANCE_RULES[sKey]?.name || sKey);
+                  if (lateShiftNames.length > 0) {
+                    isLateDay = true;
+                    lateDetail = `বিলম্ব শিফট: ${lateShiftNames.join(", ")}`;
+                  } else if (log.checkInStatus === "Late") {
+                    isLateDay = true;
+                    lateDetail = `প্রবেশ: ${formatDhakaTimeCompact(log.checkInTime)}`;
+                  }
+                } else if (log?.checkInStatus === "Late") {
+                  isLateDay = true;
+                  lateDetail = `প্রবেশ: ${formatDhakaTimeCompact(log.checkInTime)}`;
+                }
+
+                if (isLateDay) {
+                  lateDays++;
+                  auditLog.push({
+                    date: dateStr,
+                    status: "LATE",
+                    statusLabelBn: "বিলম্বে উপস্থিতি",
+                    reason: lateDetail || "বিলম্বে প্রবেশ",
+                    deductionDays: 0,
+                  });
+                }
+              }
+            }
+          }
+
+          const lateDeductionDays = Math.floor(lateDays / 3);
+          const totalDeductionDays = unapprovedAbsentDays + lateDeductionDays;
+
+          results.push({
+            mongoId: teacher.mongoId,
+            teacherId: teacher.teacherId,
+            teacherName: teacher.teacherName,
+            teacherEmail: teacher.teacherEmail,
+            designation: teacher.designation,
+            category: categoryKey,
+            categoryLabelBn,
+            totalOfficeDays,
+            approvedLeaveDays,
+            unapprovedAbsentDays,
+            shiftAbsenceDays,
+            lateDays,
+            lateDeductionDays,
+            totalDeductionDays,
+            auditLog,
+          });
+        }
+
+        // Sort highest deduction days first, then by teacher name
+        results.sort((a, b) => {
+          if (b.totalDeductionDays !== a.totalDeductionDays) {
+            return b.totalDeductionDays - a.totalDeductionDays;
+          }
+          return String(a.teacherName || "").localeCompare(
+            String(b.teacherName || ""),
+          );
+        });
+
+        const totals = {
+          totalTeachers: results.length,
+          teachersWithDeduction: results.filter((r) => r.totalDeductionDays > 0)
+            .length,
+          totalUnapprovedAbsentDays: results.reduce(
+            (s, r) => s + r.unapprovedAbsentDays,
+            0,
+          ),
+          totalLateDays: results.reduce((s, r) => s + r.lateDays, 0),
+          totalLateDeductionDays: results.reduce(
+            (s, r) => s + r.lateDeductionDays,
+            0,
+          ),
+          totalDeductionDays: results.reduce(
+            (s, r) => s + r.totalDeductionDays,
+            0,
+          ),
+        };
+
+        res.status(200).json({
+          success: true,
+          month: String(safeMonth).padStart(2, "0"),
+          year: String(yearNum),
+          monthKey: monthStr,
+          daysInMonth,
+          evaluatedUpTo:
+            monthStr === todayStr.slice(0, 7)
+              ? todayStr
+              : `${monthStr}-${String(daysInMonth).padStart(2, "0")}`,
+          summary: totals,
+          data: results,
+        });
+      } catch (error) {
+        console.error("GET /api/finance/salary-deduction error:", error);
+        res.status(500).json({
+          success: false,
+          message: "বেতন কর্তন রিপোর্ট প্রস্তুত করতে সার্ভার ত্রুটি হয়েছে।",
+        });
+      }
+    },
+  );
 
   return router;
 }
