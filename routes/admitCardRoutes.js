@@ -1,6 +1,7 @@
 const express = require("express");
 const { ObjectId } = require("mongodb");
 const institutionConfig = require("../config/institutionConfig");
+const { getStudentLiveLedger } = require("../utils/studentFinanceLedger");
 
 function admitCardRoutes(collections, helpers) {
   const router = express.Router();
@@ -10,7 +11,7 @@ function admitCardRoutes(collections, helpers) {
     seatPlansCollection,
     settingsCollection,
   } = collections;
-  const { sanitizeYear } = helpers;
+  const { sanitizeYear, getAuthUser, isStudentOrParentUser } = helpers;
 
   /**
    * পরীক্ষার নামের তালিকা পাওয়ার API
@@ -283,6 +284,22 @@ function admitCardRoutes(collections, helpers) {
           success: false,
           message: "শিক্ষার্থী পাওয়া যায়নি।",
         });
+      }
+
+      // শিক্ষার্থী/অভিভাবক রোলের জন্য বকেয়া যাচাই (Due-Gate Enforcement)
+      const authUser = getAuthUser ? await getAuthUser(req) : null;
+      if (isStudentOrParentUser && isStudentOrParentUser(authUser)) {
+        const ledger = await getStudentLiveLedger(collections, student);
+        const dueAmount = ledger?.summary?.netPayable ?? 0;
+        if (dueAmount > 0) {
+          return res.status(403).json({
+            success: false,
+            blockedByDue: true,
+            dueAmount,
+            dueVoucherPath: `/dashboard/parent/payments?studentId=${encodeURIComponent(student.studentId || "")}#due-voucher`,
+            message: `আপনার মোট ৳ ${dueAmount.toLocaleString("bn-BD")} বকেয়া রয়েছে। প্রবেশপত্র (Admit Card) সংগ্রহের জন্য সম্পূর্ণ বকেয়া পরিশোধ করুন।`,
+          });
+        }
       }
 
       const routines = await routinesCollection

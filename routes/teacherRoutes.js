@@ -52,7 +52,12 @@ function teacherRoutes(collections) {
     const lower = d.toLowerCase();
     if (lower === "residential_teacher") return "আবাসিক শিক্ষক";
     if (lower === "hifz_teacher") return "হিফজ শিক্ষক";
-    if (lower === "teacher" || lower === "admin" || lower === "superadmin") {
+    if (
+      lower === "teacher" ||
+      lower === "admin" ||
+      lower === "superadmin" ||
+      lower === "super_admin"
+    ) {
       return "অনাবাসিক শিক্ষক";
     }
     return d || "শিক্ষক";
@@ -247,7 +252,7 @@ function teacherRoutes(collections) {
         teacherUsers = await usersCollection
           .find({
             $or: [
-              { role: { $regex: /^(teacher|residential_teacher|hifz_teacher|admin|superadmin)$/i } },
+              { role: { $regex: /^(teacher|residential_teacher|hifz_teacher|admin|superadmin|super_admin)$/i } },
               { permissions: "teacher" },
             ],
           })

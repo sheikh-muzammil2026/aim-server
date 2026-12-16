@@ -78,6 +78,11 @@ async function connectDB() {
     offDaysCollection: database.collection("attendance_off_days"),
     teacherLeavesCollection: database.collection("teacher_leaves"),
     parentFeedbacksCollection: database.collection("parent_feedbacks"),
+    noticesCollection: database.collection("notices"),
+    classTeacherAssignmentsCollection: database.collection(
+      "class_teacher_assignments",
+    ),
+    auditLogsCollection: database.collection("audit_logs"),
   };
 
   // ডুপ্লিকেট মার্কস রোধে ইউনিক কম্পাউন্ড ইনডেক্স নিশ্চিত করা
@@ -142,6 +147,69 @@ async function connectDB() {
     .createIndex(
       { studentId: 1, status: 1, createdAt: -1 },
       { name: "idx_due_vouchers_student_status" },
+    )
+    .catch(() => {});
+
+  // স্টুডেন্ট আইডি দিয়ে লগইন ও পোর্টাল ইউজার লিংকিং ইনডেক্স
+  collections.usersCollection
+    .createIndex(
+      { studentId: 1 },
+      { sparse: true, name: "idx_users_student_id" },
+    )
+    .catch(() => {});
+
+  // শ্রেণি শিক্ষক অ্যাসাইনমেন্ট ও টার্গেটেড নোটিশ ইনডেক্স
+  collections.classTeacherAssignmentsCollection
+    .createIndex(
+      { teacherEmail: 1, isActive: 1 },
+      { name: "idx_class_teachers_email_active" },
+    )
+    .catch(() => {});
+  collections.classTeacherAssignmentsCollection
+    .createIndex(
+      { className: 1, division: 1, isActive: 1 },
+      { name: "idx_class_teachers_class_div" },
+    )
+    .catch(() => {});
+  collections.noticesCollection
+    .createIndex(
+      { audienceType: 1, isActive: 1, createdAt: -1 },
+      { name: "idx_notices_audience_active" },
+    )
+    .catch(() => {});
+  collections.noticesCollection
+    .createIndex(
+      { targetClass: 1, isActive: 1 },
+      { sparse: true, name: "idx_notices_target_class" },
+    )
+    .catch(() => {});
+  collections.noticesCollection
+    .createIndex(
+      { targetStudentId: 1, isActive: 1 },
+      { sparse: true, name: "idx_notices_target_student" },
+    )
+    .catch(() => {});
+
+  // সুপার অ্যাডমিন গ্লোবাল CRUD অডিট লগ ইনডেক্স
+  collections.auditLogsCollection
+    .createIndex({ timestamp: -1 }, { name: "idx_audit_logs_timestamp" })
+    .catch(() => {});
+  collections.auditLogsCollection
+    .createIndex(
+      { "actor.role": 1, timestamp: -1 },
+      { name: "idx_audit_logs_actor_role" },
+    )
+    .catch(() => {});
+  collections.auditLogsCollection
+    .createIndex(
+      { action: 1, timestamp: -1 },
+      { name: "idx_audit_logs_action" },
+    )
+    .catch(() => {});
+  collections.auditLogsCollection
+    .createIndex(
+      { module: 1, timestamp: -1 },
+      { name: "idx_audit_logs_module" },
     )
     .catch(() => {});
 
