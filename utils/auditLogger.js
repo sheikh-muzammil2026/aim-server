@@ -129,6 +129,7 @@ function buildTargetSummary(moduleName, doc, body = {}, targetId = "") {
 
 const SKIP_PATHS = [
   /^\/api\/auth\/resolve-student-account/i,
+  /^\/api\/auth\/logout/i,
   /^\/api\/assistant\//i,
   /^\/api\/chat$/i,
   /^\/api\/fatwa-assistant$/i,

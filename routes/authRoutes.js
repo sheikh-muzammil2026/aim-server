@@ -6,7 +6,7 @@ const {
 } = require("../mailer");
 const { ensureStudentPortalAccount } = require("../utils/studentAccountHelper");
 
-function authRoutes(collections, helpers) {
+function authRoutes(collections, helpers, database) {
   const router = express.Router();
   const {
     usersCollection,
@@ -21,6 +21,91 @@ function authRoutes(collections, helpers) {
     escapeRegex,
     buildStudentIdQuery,
   } = helpers;
+
+  /**
+   * ০০. সার্ভার-সাইড লগআউট ও MongoDB সেশন ইনভ্যালিডেশন API
+   * Endpoint: POST /api/auth/logout
+   */
+  router.post("/api/auth/logout", async (req, res) => {
+    try {
+      const rawCookieHeader = String(req.headers.cookie || "");
+      const cookieMap = {};
+      for (const pair of rawCookieHeader.split(";")) {
+        const idx = pair.indexOf("=");
+        if (idx > 0) {
+          const k = pair.slice(0, idx).trim();
+          const v = pair.slice(idx + 1).trim();
+          cookieMap[k] = v;
+        }
+      }
+
+      const rawToken =
+        req.body?.sessionToken ||
+        cookieMap["__Secure-better-auth.session_token"] ||
+        cookieMap["better-auth.session_token"] ||
+        "";
+
+      if (rawToken && database) {
+        const decoded = (() => {
+          try {
+            return decodeURIComponent(String(rawToken));
+          } catch {
+            return String(rawToken);
+          }
+        })();
+        const unsignedToken = decoded.split(".")[0];
+        const candidates = Array.from(
+          new Set([String(rawToken), decoded, unsignedToken].filter(Boolean)),
+        );
+        if (candidates.length > 0) {
+          await database
+            .collection("session")
+            .deleteMany({ token: { $in: candidates } })
+            .catch(() => {});
+        }
+      }
+
+      const isSecure =
+        req.secure ||
+        String(req.headers["x-forwarded-proto"] || "")
+          .split(",")[0]
+          .trim()
+          .toLowerCase() === "https";
+
+      const cookieNames = [
+        "better-auth.session_token",
+        "__Secure-better-auth.session_token",
+        "better-auth.session_data",
+        "__Secure-better-auth.session_data",
+        "better-auth.dont_remember",
+        "__Secure-better-auth.dont_remember",
+      ];
+
+      for (const name of cookieNames) {
+        res.clearCookie(name, {
+          path: "/",
+          httpOnly: true,
+          sameSite: "lax",
+          secure: name.startsWith("__Secure-") || isSecure,
+        });
+      }
+
+      res.setHeader(
+        "Cache-Control",
+        "no-store, no-cache, must-revalidate, proxy-revalidate",
+      );
+      return res.json({
+        success: true,
+        message: "সফলভাবে লগআউট সম্পন্ন হয়েছে।",
+      });
+    } catch (error) {
+      console.error("Backend logout error:", error);
+      return res.status(500).json({
+        success: false,
+        message: "লগআউট করতে সমস্যা হয়েছে।",
+      });
+    }
+  });
 
   /**
    * ০. শিক্ষার্থী আইডি (Student ID) থেকে Better-Auth অ্যাকাউন্ট রিজলভ API
