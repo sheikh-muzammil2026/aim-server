@@ -34,6 +34,7 @@ const classTeacherRoutes = require("./routes/classTeacherRoutes");
 const auditLogRoutes = require("./routes/auditLogRoutes");
 const uploadRoutes = require("./routes/uploadRoutes");
 const verifyRoutes = require("./routes/verifyRoutes");
+const certificateRoutes = require("./routes/certificateRoutes");
 
 // 3. Domain Modules
 const administrationRoutes = require("./routes/administrationRoutes");
@@ -83,6 +84,7 @@ async function run() {
     app.use(auditLogRoutes(collections, authHelpers, database));
     app.use(uploadRoutes(collections, authHelpers, database));
     app.use(verifyRoutes(collections, authHelpers, database));
+    app.use(certificateRoutes(collections, authHelpers, database));
 
     // Mount Existing Domain Modules
     administrationRoutes(app, database);

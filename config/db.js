@@ -83,6 +83,7 @@ async function connectDB() {
       "class_teacher_assignments",
     ),
     auditLogsCollection: database.collection("audit_logs"),
+    certificatesCollection: database.collection("certificates"),
   };
 
   // ডুপ্লিকেট মার্কস রোধে ইউনিক কম্পাউন্ড ইনডেক্স নিশ্চিত করা
@@ -210,6 +211,20 @@ async function connectDB() {
     .createIndex(
       { module: 1, timestamp: -1 },
       { name: "idx_audit_logs_module" },
+    )
+    .catch(() => {});
+
+  // Certificate auto-code unique index & student+session+type lookup index
+  collections.certificatesCollection
+    .createIndex(
+      { certificateCode: 1 },
+      { unique: true, sparse: true, name: "unique_certificate_code" },
+    )
+    .catch(() => {});
+  collections.certificatesCollection
+    .createIndex(
+      { studentId: 1, sessionYear: 1, certType: 1 },
+      { name: "idx_certificates_student_session_type" },
     )
     .catch(() => {});
 

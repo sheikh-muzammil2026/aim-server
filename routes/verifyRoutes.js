@@ -474,14 +474,21 @@ function createVerifyRoutes(collections, authHelpers, database) {
         .findOne(
           {
             $or: [
+              { certificateCode: compact },
               { refNumber: compact },
-              ...(flexRegex ? [{ refNumber: { $regex: flexRegex } }] : []),
+              ...(flexRegex
+                ? [
+                    { certificateCode: { $regex: flexRegex } },
+                    { refNumber: { $regex: flexRegex } },
+                  ]
+                : []),
               ...(ObjectId.isValid(compact) ? [{ _id: new ObjectId(compact) }] : []),
             ],
           },
           {
             projection: {
               status: 1,
+              certificateCode: 1,
               certificateType: 1,
               certificateTypeAr: 1,
               refNumber: 1,
@@ -507,9 +514,10 @@ function createVerifyRoutes(collections, authHelpers, database) {
           type: "certificate",
           status: valid ? "Valid" : "Revoked",
           isValid: valid,
+          certificateCode: certDoc.certificateCode || "",
           certificateType: certDoc.certificateType || "Official Certificate",
           certificateTypeAr: certDoc.certificateTypeAr || "",
-          refNumber: certDoc.refNumber || compact,
+          refNumber: certDoc.refNumber || certDoc.certificateCode || compact,
           studentName: certDoc.studentName || certDoc.studentNameEnglish || "",
           studentId: toEnglishDigits(certDoc.studentId || ""),
           className: certDoc.className || "",
