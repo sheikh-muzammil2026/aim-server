@@ -134,6 +134,7 @@ const SKIP_PATHS = [
   /^\/api\/chat$/i,
   /^\/api\/fatwa-assistant$/i,
   /^\/api\/superadmin\/audit-logs/i,
+  /^\/api\/upload(\/|$)/i,
 ];
 
 /**

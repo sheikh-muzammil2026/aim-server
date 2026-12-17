@@ -1,6 +1,7 @@
 const express = require("express");
 const institutionConfig = require("../config/institutionConfig");
 const { ObjectId } = require("mongodb");
+const { requireAuth } = require("../middleware/authMiddleware");
 const {
   isWithinMadrasaGeofence,
   isValidDateStr,
@@ -37,7 +38,7 @@ const {
   buildMonthlyTeacherSheets,
 } = require("../utils/teacherAttendanceService");
 
-function teacherRoutes(collections) {
+function teacherRoutes(collections, authHelpers = {}) {
   const router = express.Router();
   const {
     teachersCollection,
@@ -46,6 +47,7 @@ function teacherRoutes(collections) {
     offDaysCollection,
     teacherLeavesCollection,
   } = collections;
+  const getAuthUser = authHelpers?.getAuthUser;
 
   function normalizeDesignation(rawDesignation = "") {
     const d = String(rawDesignation || "").trim();
@@ -202,6 +204,93 @@ function teacherRoutes(collections) {
         success: false,
         message: "সার্ভারে প্রোফাইল সেভ করতে সমস্যা হয়েছে।",
         error: error.message,
+      });
+    }
+  });
+
+  /**
+   * Strict self-only endpoint for a logged-in teacher to fetch their own ID card data.
+   * Ignores all query/param overrides and strictly derives identity from req.authUser.
+   * Endpoint: GET /api/teacher/my-id-card
+   */
+  const requireTeacherAuth = getAuthUser
+    ? requireAuth(getAuthUser)
+    : (req, res) =>
+        res.status(401).json({
+          success: false,
+          message: "অননুমোদিত অনুরোধ। অনুগ্রহ করে লগইন করুন।",
+        });
+
+  router.get("/api/teacher/my-id-card", requireTeacherAuth, async (req, res) => {
+    try {
+      const authUser = req.authUser;
+      const cleanEmail = String(authUser?.email || "").trim().toLowerCase();
+      const authTeacherId = String(authUser?.teacherId || "").trim();
+
+      if (!cleanEmail && !authTeacherId) {
+        return res.status(401).json({
+          success: false,
+          message: "অননুমোদিত অনুরোধ। অনুগ্রহ করে লগইন করুন।",
+        });
+      }
+
+      const orFilters = [];
+      if (cleanEmail) {
+        const escapedEmail = cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        orFilters.push({ email: { $regex: new RegExp(`^${escapedEmail}$`, "i") } });
+      }
+      if (authTeacherId) {
+        orFilters.push({ teacherId: authTeacherId });
+      }
+
+      const teacher = await teachersCollection.findOne({ $or: orFilters });
+
+      if (!teacher) {
+        return res.status(404).json({
+          success: false,
+          notLinked: true,
+          message:
+            "আপনার শিক্ষক প্রোফাইলটি এখনও সিস্টেমে যুক্ত করা হয়নি। আইডি কার্ড পেতে অনুগ্রহ করে প্রশাসনিক দফতরে যোগাযোগ করুন।",
+        });
+      }
+
+      const resolvedPhoto =
+        teacher.profileImage ||
+        teacher.photo ||
+        teacher.image ||
+        authUser?.image ||
+        "";
+
+      const resolvedTeacherId =
+        String(teacher.teacherId || teacher.idNo || authTeacherId || "").trim() ||
+        "";
+
+      return res.status(200).json({
+        success: true,
+        data: {
+          _id: teacher._id,
+          fullName: teacher.fullName || teacher.name || authUser?.name || "",
+          name: teacher.name || teacher.fullName || authUser?.name || "",
+          designation: normalizeDesignation(
+            teacher.designation || authUser?.designation || "শিক্ষক",
+          ),
+          teacherId: resolvedTeacherId,
+          idNo: resolvedTeacherId,
+          phone: teacher.phone || teacher.mobile || "",
+          dateOfBirth: teacher.dateOfBirth || teacher.dob || "",
+          bloodGroup: teacher.bloodGroup || teacher.blood || "",
+          profileImage: resolvedPhoto,
+          image: resolvedPhoto,
+          userImage: authUser?.image || "",
+          joiningDate: teacher.joiningDate || "",
+          status: teacher.status || "active",
+        },
+      });
+    } catch (error) {
+      console.error("Fetch teacher my-id-card error:", error);
+      return res.status(500).json({
+        success: false,
+        message: "আইডি কার্ডের তথ্য লোড করতে সার্ভারে সমস্যা হয়েছে।",
       });
     }
   });
