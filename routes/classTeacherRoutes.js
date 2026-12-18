@@ -5,6 +5,7 @@ const {
   requireRolesOrPermissions,
 } = require("../middleware/authMiddleware");
 const { extractStudentProfile } = require("../utils/studentFinanceLedger");
+const institutionConfig = require("../config/institutionConfig");
 
 function classTeacherRoutes(collections, authHelpers, database) {
   const router = express.Router();
@@ -72,14 +73,17 @@ function classTeacherRoutes(collections, authHelpers, database) {
         className,
         division = "all",
         section = "",
-        sessionYear = "২০২৬",
+        sessionYear = institutionConfig.academics.currentSessionBn,
       } = req.body || {};
 
       const cleanEmail = String(teacherEmail || "").trim().toLowerCase();
       const cleanClass = String(className || "").trim();
       const cleanDivision = String(division || "all").trim();
       const cleanSection = String(section || "").trim();
-      const cleanYear = sanitizeYear(sessionYear, "২০২৬");
+      const cleanYear = sanitizeYear(
+        sessionYear,
+        institutionConfig.academics.currentSessionBn,
+      );
 
       if (!cleanEmail || !cleanClass) {
         return res.status(400).json({

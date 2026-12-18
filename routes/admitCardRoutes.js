@@ -115,8 +115,8 @@ function admitCardRoutes(collections, helpers) {
             "কলম/পেন্সিল, রাবারসহ প্রয়োজনীয় জিনিস সাথে আনতে হবে",
           ],
           signatures: {
-            principal: "/principle's_signature.jpg",
-            controller: "/principle's_signature.jpg",
+            principal: institutionConfig.assets.principalSignature,
+            controller: institutionConfig.assets.controllerSignature,
           },
         };
         await settingsCollection.insertOne(admitCardSettings);
@@ -203,7 +203,7 @@ function admitCardRoutes(collections, helpers) {
           fatherNameEnglish: student.fatherNameEnglish || "N/A",
           studentImage: student.studentImage || student.photoUrl || "",
           photoUrl: student.photoUrl || student.studentImage || "",
-          sessionYear: sanitizeYear(student.sessionYear, "২০২৬"),
+          sessionYear: sanitizeYear(student.sessionYear, institutionConfig.academics.currentSessionBn),
           divisionName,
           divisionKey,
           className,
@@ -327,8 +327,8 @@ function admitCardRoutes(collections, helpers) {
             "কলম/পেন্সিল, রাবারসহ প্রয়োজনীয় জিনিস সাথে আনতে হবে",
           ],
           signatures: {
-            principal: "/principle's_signature.jpg",
-            controller: "/principle's_signature.jpg",
+            principal: institutionConfig.assets.principalSignature,
+            controller: institutionConfig.assets.controllerSignature,
           },
         };
         await settingsCollection.insertOne(admitCardSettings);
@@ -408,7 +408,7 @@ function admitCardRoutes(collections, helpers) {
         fatherNameEnglish: student.fatherNameEnglish || "N/A",
         studentImage: student.studentImage || student.photoUrl || "",
         photoUrl: student.photoUrl || student.studentImage || "",
-        sessionYear: sanitizeYear(student.sessionYear, "২০২৬"),
+        sessionYear: sanitizeYear(student.sessionYear, institutionConfig.academics.currentSessionBn),
         divisionName,
         divisionKey,
         className,

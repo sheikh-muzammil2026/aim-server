@@ -3,6 +3,7 @@ const {
   isWeeklyOffDay,
   isValidDateStr,
 } = require("./attendanceConfig");
+const institutionConfig = require("../config/institutionConfig");
 
 const BN_TO_EN_MAP = {
   "০": "0",
@@ -131,7 +132,7 @@ function formatDhakaTimeShort(iso) {
   if (!iso) return "";
   try {
     return new Intl.DateTimeFormat("en-US", {
-      timeZone: "Asia/Dhaka",
+      timeZone: institutionConfig.campus.timezone,
       hour: "2-digit",
       minute: "2-digit",
       hour12: true,

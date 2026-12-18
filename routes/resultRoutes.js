@@ -1,4 +1,5 @@
 const express = require("express");
+const institutionConfig = require("../config/institutionConfig");
 const { getStudentLiveLedger } = require("../utils/studentFinanceLedger");
 const {
   CLASS_FOUR_EXCLUDED_BGS_NAMES,
@@ -303,7 +304,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
       const examKey = normalizeExamKey(examType);
 
       const targetPublished = Boolean(isPublished);
-      const academicYear = sanitizeYear(year, "২০২৬");
+      const academicYear = sanitizeYear(year, institutionConfig.academics.currentSessionBn);
 
       const filter = {
         year: { $regex: new RegExp(`^${academicYear}`) },
@@ -496,7 +497,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      const academicYear = sanitizeYear(year, "২০২৬");
+      const academicYear = sanitizeYear(year, institutionConfig.academics.currentSessionBn);
 
       const filter = {
         year: { $regex: new RegExp(`^${academicYear}`) },
@@ -555,7 +556,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      const cleanYear = sanitizeYear(year, "২০২৬");
+      const cleanYear = sanitizeYear(year, institutionConfig.academics.currentSessionBn);
 
       if (isExcludedSubjectForClass(subject, studentClass)) {
         return res.status(200).json({
@@ -654,7 +655,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      const targetYear = sanitizeYear(year, "২০২৬");
+      const targetYear = sanitizeYear(year, institutionConfig.academics.currentSessionBn);
 
       // ১. ডায়নামিক ফিল্টার অবজেক্ট দিয়ে ওই ক্লাসের Approved এবং Active শিক্ষার্থীদের খুঁজে বের করা
       const studentQuery = {
@@ -932,7 +933,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
             ? "ct"
             : "term";
 
-      const targetYear = sanitizeYear(year, "২০২৬");
+      const targetYear = sanitizeYear(year, institutionConfig.academics.currentSessionBn);
 
       const bnToEnDigits = (str = "") =>
         String(str).replace(/[০-৯]/g, (d) => "০১২৩৪৫৬৭৮৯".indexOf(d));
@@ -1355,7 +1356,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      const academicYear = sanitizeYear(year, "২০২৬");
+      const academicYear = sanitizeYear(year, institutionConfig.academics.currentSessionBn);
 
       // অথেনটিকেশন ও টিচার ক্রেডেনশিয়াল নির্ধারণ
       const authUser = await getAuthUser(req);
@@ -1553,7 +1554,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      const targetYear = sanitizeYear(year, "২০২৬");
+      const targetYear = sanitizeYear(year, institutionConfig.academics.currentSessionBn);
       const examKey = normalizeExamKey(examType);
 
       const classStudentQuery = {

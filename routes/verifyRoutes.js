@@ -75,7 +75,7 @@ function normalizeCodeInput(raw) {
 function buildFlexibleCodeRegex(code) {
   const compact = String(code || "").replace(/\s+/g, "");
   if (!compact) return null;
-  // Allow matching slash or hyphen interchangeably (e.g., AIM/2026/COM-001 vs AIM-2026-COM-001)
+  // Allow matching slash or hyphen interchangeably (e.g., CODE/YYYY/COM-001 vs CODE-YYYY-COM-001)
   const parts = compact.split(/[/\-]+/).filter(Boolean).map(escapeRegex);
   if (parts.length === 0) return null;
   return new RegExp(`^\\s*${parts.join("[/\\-\\s]*")}\\s*$`, "i");
@@ -83,29 +83,29 @@ function buildFlexibleCodeRegex(code) {
 
 function resolveStudentClassInfo(student) {
   if (!student) {
-    return { className: "N/A", divisionName: "General" };
+    return { className: "", divisionName: "" };
   }
   if (student.divisionPreHifz?.active) {
     return {
-      className: student.divisionPreHifz.class || "Pre-Hifz",
+      className: student.divisionPreHifz.class || "",
       divisionName: "Pre-Hifz",
     };
   }
   if (student.divisionHifz?.active) {
     return {
-      className: student.divisionHifz.class || "Hifzul Quran",
+      className: student.divisionHifz.class || "",
       divisionName: "Hifzul Quran",
     };
   }
   if (student.divisionAcademy?.active) {
     return {
-      className: student.divisionAcademy.class || "Academic",
+      className: student.divisionAcademy.class || "",
       divisionName: "Academic",
     };
   }
   return {
-    className: student.officeUse?.recommendedClass || "General",
-    divisionName: "General",
+    className: student.officeUse?.recommendedClass || "",
+    divisionName: "",
   };
 }
 
@@ -515,7 +515,7 @@ function createVerifyRoutes(collections, authHelpers, database) {
           status: valid ? "Valid" : "Revoked",
           isValid: valid,
           certificateCode: certDoc.certificateCode || "",
-          certificateType: certDoc.certificateType || "Official Certificate",
+          certificateType: certDoc.certificateType || "",
           certificateTypeAr: certDoc.certificateTypeAr || "",
           refNumber: certDoc.refNumber || certDoc.certificateCode || compact,
           studentName: certDoc.studentName || certDoc.studentNameEnglish || "",
@@ -537,16 +537,13 @@ function createVerifyRoutes(collections, authHelpers, database) {
 
     let student = null;
     let parsedYear = "";
-    let certMeta = { en: "Certificate of Completion", ar: "شهادة إتمام الدراسة" };
+    let certMeta = { en: "", ar: "" };
     let canonicalRef = compact;
 
     if (refMatch) {
       const [, orgCode, yearStr, certCodeRaw, extractedId] = refMatch;
       const certCode = certCodeRaw.toUpperCase();
-      certMeta = CERT_CODE_MAP[certCode] || {
-        en: "Official Certificate",
-        ar: "شهادة رسمية",
-      };
+      certMeta = CERT_CODE_MAP[certCode] || { en: "", ar: "" };
       parsedYear = yearStr;
       canonicalRef = `${orgCode.toUpperCase()}/${yearStr}/${certCode}-${extractedId}`;
       student = await findStudentByCode(extractedId);
@@ -574,7 +571,10 @@ function createVerifyRoutes(collections, authHelpers, database) {
       studentId: toEnglishDigits(student.studentId || ""),
       className,
       divisionName,
-      course: `${className} (${divisionName})`,
+      course:
+        className && divisionName
+          ? `${className} (${divisionName})`
+          : className || divisionName || "",
       sessionYear: parsedYear || toEnglishDigits(student.sessionYear || ""),
       grade: "",
       score: "",
@@ -879,7 +879,7 @@ function createVerifyRoutes(collections, authHelpers, database) {
   async function handleVerifyRequest(req, res) {
     try {
       const rawType = String(req.params.type || "").trim().toLowerCase();
-      // Support both `:code` and multi-segment unencoded paths (e.g. `AIM/2026/COM-001`)
+      // Support both `:code` and multi-segment unencoded paths (e.g. `CODE/YYYY/COM-001`)
       const rawCode = Array.isArray(req.params.code)
         ? req.params.code.join("/")
         : req.params.code;

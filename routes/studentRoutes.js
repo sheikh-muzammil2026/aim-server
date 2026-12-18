@@ -2,6 +2,7 @@ const express = require("express");
 const { ObjectId } = require("mongodb");
 const { requireAdmin } = require("../middleware/authMiddleware");
 const { ensureStudentPortalAccount } = require("../utils/studentAccountHelper");
+const institutionConfig = require("../config/institutionConfig");
 
 function studentRoutes(collections, helpers) {
   const router = express.Router();
@@ -416,12 +417,12 @@ function studentRoutes(collections, helpers) {
           "seatPlan.hallNo": cleanHallNo,
           "seatPlan.benchNo": cleanBenchNo,
           "seatPlan.seatNo": cleanSeatNo,
-          "seatPlan.academicYear": rawAcademicYear || cleanYear || "২০২৬",
+          "seatPlan.academicYear": rawAcademicYear || cleanYear || institutionConfig.academics.currentSessionBn,
           "seatPlan.examName": cleanExamName,
           hallNo: cleanHallNo,
           benchNo: cleanBenchNo,
           seatNo: cleanSeatNo,
-          academicYear: rawAcademicYear || cleanYear || "২০২৬",
+          academicYear: rawAcademicYear || cleanYear || institutionConfig.academics.currentSessionBn,
           examName: cleanExamName,
           updatedAt: new Date(),
         },
@@ -436,7 +437,7 @@ function studentRoutes(collections, helpers) {
           hallNo: cleanHallNo,
           benchNo: cleanBenchNo,
           seatNo: cleanSeatNo,
-          academicYear: rawAcademicYear || cleanYear || "২০২৬",
+          academicYear: rawAcademicYear || cleanYear || institutionConfig.academics.currentSessionBn,
           examName: cleanExamName,
         },
       });
@@ -644,12 +645,12 @@ function studentRoutes(collections, helpers) {
                 "seatPlan.hallNo": cleanHallNo,
                 "seatPlan.benchNo": cleanBenchNo,
                 "seatPlan.seatNo": cleanSeatNo,
-                "seatPlan.academicYear": rawYear || "২০২৬",
+                "seatPlan.academicYear": rawYear || institutionConfig.academics.currentSessionBn,
                 "seatPlan.examName": cleanExam,
                 hallNo: cleanHallNo,
                 benchNo: cleanBenchNo,
                 seatNo: cleanSeatNo,
-                academicYear: rawYear || "২০২৬",
+                academicYear: rawYear || institutionConfig.academics.currentSessionBn,
                 examName: cleanExam,
                 updatedAt: new Date(),
               },
@@ -731,7 +732,7 @@ function studentRoutes(collections, helpers) {
       if (updatedData.sessionYear) {
         updatedData.sessionYear = sanitizeYear(
           updatedData.sessionYear,
-          "২০২৬",
+          institutionConfig.academics.currentSessionBn,
         );
       }
 
@@ -1201,7 +1202,8 @@ function studentRoutes(collections, helpers) {
           );
         } else {
           finalEmail =
-            providedEmail || `student.${canonicalSid}@portal.aimhabiganj.local`;
+            providedEmail ||
+            `student.${canonicalSid}@${institutionConfig.contacts.portalEmailDomain}`;
 
           const emailConflict = await usersCollection.findOne({
             email: { $regex: new RegExp(`^${escapeRegex(finalEmail)}$`, "i") },

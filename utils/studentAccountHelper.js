@@ -1,4 +1,5 @@
 const { ObjectId } = require("mongodb");
+const institutionConfig = require("../config/institutionConfig");
 
 /**
  * Ensures a student has a linked Better Auth portal account (`user` + `account` credential)
@@ -96,7 +97,10 @@ async function ensureStudentPortalAccount({
     user = { ...user, ...setPatch };
   } else {
     // Choose a non-conflicting email (prefer guardian email only if unused)
-    let chosenEmail = `student.${canonicalSid}@portal.aimhabiganj.local`;
+    const portalEmailDomain =
+      institutionConfig.contacts?.portalEmailDomain ||
+      `portal.${institutionConfig.dbName}.local`;
+    let chosenEmail = `student.${canonicalSid}@${portalEmailDomain}`;
     for (const candidate of candidateEmails) {
       const conflict = await usersCollection.findOne({
         email: { $regex: new RegExp(`^${escapeRegex(candidate)}$`, "i") },
@@ -112,7 +116,7 @@ async function ensureStudentPortalAccount({
       email: { $regex: new RegExp(`^${escapeRegex(chosenEmail)}$`, "i") },
     });
     if (syntheticConflict) {
-      chosenEmail = `student.${canonicalSid}.${Date.now().toString(36)}@portal.aimhabiganj.local`;
+      chosenEmail = `student.${canonicalSid}.${Date.now().toString(36)}@${portalEmailDomain}`;
     }
 
     const newUserDoc = {

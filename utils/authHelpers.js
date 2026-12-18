@@ -1,5 +1,6 @@
 const crypto = require("node:crypto");
 const { ObjectId } = require("mongodb");
+const institutionConfig = require("../config/institutionConfig");
 
 // শিক্ষাবর্ষ / সেশন স্যানিটাইজেশন হেল্পার (একক বছর নিশ্চিত করতে)
 const sanitizeYear = (yearStr, fallback = "") => {
@@ -119,7 +120,7 @@ const getClientBaseUrl = (req) => {
   }
   return (
     process.env.CLIENT_BASE_URL ||
-    process.env.NEXT_PUBLIC_BASE_URI ||
+    institutionConfig.contacts.website ||
     "http://localhost:3000"
   );
 };

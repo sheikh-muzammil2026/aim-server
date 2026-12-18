@@ -610,7 +610,7 @@ function portalRoutes(collections, authHelpers, database) {
 
       const targetYear = sanitizeYear(
         year || activeStudent.sessionYear,
-        institutionConfig.academics.currentSessionBn || "২০২৬",
+        institutionConfig.academics.currentSessionBn,
       );
       const canonicalStudentId = String(activeStudent.studentId || "").trim();
       const studentClass = studentBrief.className;
@@ -994,8 +994,8 @@ function portalRoutes(collections, authHelpers, database) {
           "কলম/পেন্সিল, রাবারসহ প্রয়োজনীয় জিনিস সাথে আনতে হবে",
         ],
         signatures: {
-          principal: "/principle's_signature.jpg",
-          controller: "/principle's_signature.jpg",
+          principal: institutionConfig.assets.principalSignature,
+          controller: institutionConfig.assets.controllerSignature,
         },
       };
 
@@ -1051,7 +1051,10 @@ function portalRoutes(collections, authHelpers, database) {
         fatherNameEnglish: activeStudent.fatherNameEnglish || "N/A",
         studentImage:
           activeStudent.studentImage || activeStudent.photoUrl || "",
-        sessionYear: sanitizeYear(activeStudent.sessionYear, "২০২৬"),
+        sessionYear: sanitizeYear(
+          activeStudent.sessionYear,
+          institutionConfig.academics.currentSessionBn,
+        ),
         divisionName: studentBrief.division,
         divisionKey: studentBrief.divisionKey,
         className: studentBrief.className,

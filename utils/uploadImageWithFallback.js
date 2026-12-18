@@ -2,10 +2,12 @@ const {
   configureCloudinary,
   isCloudinaryConfigured,
 } = require("../config/cloudinary");
+const institutionConfig = require("../config/institutionConfig");
 
 const IMGBB_UPLOAD_ENDPOINT = "https://api.imgbb.com/1/upload";
 const DEFAULT_IMGBB_TIMEOUT_MS = 10_000;
-const DEFAULT_FOLDER = "uploads";
+const DEFAULT_FOLDER =
+  institutionConfig.uploads?.cloudinaryRootFolder || "uploads";
 
 /**
  * Sanitizes a Cloudinary folder path and nests module names under `uploads/`.

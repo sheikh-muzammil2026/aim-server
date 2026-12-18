@@ -66,21 +66,21 @@ function parseIssueYearMonth(rawDate) {
 function normalizeSessionYear(rawSession) {
   const en = toEnglishDigits(String(rawSession || "").trim());
   const firstPart = en.split(/[-–/]/)[0]?.trim();
-  return firstPart || String(new Date().getFullYear());
+  return firstPart || "";
 }
 
 /**
  * Atomically generates the next sequential certificate code for {YY}{MM}:
- * Format: AIM-{YY}{MM}01{SERIAL} (e.g., AIM-26120101)
+ * Format: {CODE}-{YY}{MM}01{SERIAL}
  */
 async function generateNextCertificateCode({
   countersCollection,
   certificatesCollection,
   yy,
   mm,
-  prefix = institutionConfig.name?.short || "AIM",
+  prefix = institutionConfig.name?.short || "",
 }) {
-  const safePrefix = String(prefix || "AIM")
+  const safePrefix = String(prefix || "")
     .trim()
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, "");
@@ -100,7 +100,7 @@ async function generateNextCertificateCode({
     const counterDoc = updated?.value ?? updated;
     const seqNum = Number(counterDoc?.seq) || 1;
     const serial = String(seqNum).padStart(2, "0");
-    const candidateCode = `${safePrefix}-${yy}${mm}01${serial}`;
+    const candidateCode = `${safePrefix ? `${safePrefix}-` : ""}${yy}${mm}01${serial}`;
 
     const exists = await certificatesCollection.findOne(
       { certificateCode: candidateCode },
@@ -192,7 +192,7 @@ function createCertificateRoutes(collections, authHelpers = {}, database) {
   );
 
   /**
-   * Issue / Save a student certificate and atomically allocate `AIM-{YY}{MM}01{SERIAL}`.
+   * Issue / Save a student certificate and atomically allocate `{CODE}-{YY}{MM}01{SERIAL}`.
    * If a certificate for the same student + session + certType already exists,
    * reuses its saved certificateCode instead of creating a duplicate.
    * Endpoint: POST /api/certificates/issue
@@ -214,7 +214,7 @@ function createCertificateRoutes(collections, authHelpers = {}, database) {
           String(body.studentId || "").trim(),
         );
         const sessionYear = normalizeSessionYear(body.sessionYear);
-        const certType = String(body.certType || "completion")
+        const certType = String(body.certType || "")
           .trim()
           .toLowerCase();
 
@@ -283,13 +283,13 @@ function createCertificateRoutes(collections, authHelpers = {}, database) {
           });
         }
 
-        // 2. Atomically allocate next monthly sequential code: AIM-{YY}{MM}01{SERIAL}
+        // 2. Atomically allocate next monthly sequential code: {CODE}-{YY}{MM}01{SERIAL}
         const certificateCode = await generateNextCertificateCode({
           countersCollection,
           certificatesCollection,
           yy,
           mm,
-          prefix: institutionConfig.name?.short || "AIM",
+          prefix: institutionConfig.name?.short || "",
         });
 
         const now = new Date();
@@ -297,12 +297,8 @@ function createCertificateRoutes(collections, authHelpers = {}, database) {
           certificateCode,
           refNumber: String(body.refNumber || "").trim(),
           certType,
-          certificateType: String(
-            body.certificateType || "Certificate of Completion",
-          ).trim(),
-          certificateTypeAr: String(
-            body.certificateTypeAr || "شهادة إتمام الدراسة",
-          ).trim(),
+          certificateType: String(body.certificateType || "").trim(),
+          certificateTypeAr: String(body.certificateTypeAr || "").trim(),
           studentId,
           studentMongoId: body.studentMongoId
             ? String(body.studentMongoId)

@@ -77,67 +77,23 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
     injectedDueVouchersCollection ||
     (database ? database.collection("finance_due_vouchers") : null);
 
-  // প্রাথমিক ফান্ড ও প্রারম্ভিক ব্যালেন্স কনফিগারেশন (কার্যকরী তারিখ: ২০২৬-১০-০১)
+  // প্রাথমিক ফান্ড ও প্রারম্ভিক ব্যালেন্স কনফিগারেশন (institutionConfig.finance থেকে লোড)
   const orgNameEn = institutionConfig.name.en;
-  const INITIAL_FUNDS = [
-    {
-      fundKey: "general_fund",
-      name: orgNameEn,
-      nameBn: "জেনারেল ব্যাংক হিসাব-১৫",
-      accountNumber: "19071310000015",
-      openingBalance: 25069.02,
-      openingDate: "2026-10-01",
-      openingMonth: "2026-10",
-      isActive: true,
-      isDefault: true,
-    },
-    {
-      fundKey: "future_fund",
-      name: `${orgNameEn}(Future Fund)`,
-      nameBn: "ফিউচার ফান্ড ব্যাংক হিসাব-৬৭৩",
-      accountNumber: "19071213000673",
-      openingBalance: 38220.52,
-      openingDate: "2026-10-01",
-      openingMonth: "2026-10",
-      isActive: true,
-      isDefault: false,
-    },
-    {
-      fundKey: "donation_fund",
-      name: `${orgNameEn}(Donation Fund)`,
-      nameBn: "ডোনেশন ফান্ড ব্যাংক হিসাব-৬৭৪",
-      accountNumber: "19071210000674",
-      openingBalance: 202892.51,
-      openingDate: "2026-10-01",
-      openingMonth: "2026-10",
-      isActive: true,
-      isDefault: false,
-    },
-    {
-      fundKey: "zakath_fund",
-      name: `${orgNameEn}(Zakath Fund)`,
-      nameBn: "যাকাত ফান্ড ব্যাংক হিসাব-৬৭৫",
-      accountNumber: "19071210000675",
-      openingBalance: 9371.1,
-      openingDate: "2026-10-01",
-      openingMonth: "2026-10",
-      isActive: true,
-      isDefault: false,
-    },
-    {
-      fundKey: "yeatim_fund",
-      name: `${orgNameEn}(Yeatim Fund)`,
-      nameBn: "এয়াতিম ফান্ড ব্যাংক হিসাব-৮০৪",
-      accountNumber: "19071210000804",
-      openingBalance: 169479.47,
-      openingDate: "2026-10-01",
-      openingMonth: "2026-10",
-      isActive: true,
-      isDefault: false,
-    },
-  ];
-
-  const DEFAULT_ACCOUNT_NUMBER = "19071310000015";
+  const FINANCE_OPENING_DATE = institutionConfig.finance.openingDate;
+  const FINANCE_OPENING_MONTH = institutionConfig.finance.openingMonth;
+  const DEFAULT_ACCOUNT_NUMBER = institutionConfig.finance.defaultAccountNumber;
+  const INITIAL_FUNDS = (institutionConfig.finance.funds || []).map((f) => ({
+    fundKey: f.fundKey,
+    name: f.nameSuffix ? `${orgNameEn}${f.nameSuffix}` : orgNameEn,
+    nameBn: f.nameBn,
+    accountNumber: f.accountNumber,
+    openingBalance: f.openingBalance,
+    openingDate: FINANCE_OPENING_DATE,
+    openingMonth: FINANCE_OPENING_MONTH,
+    isActive: f.isActive !== false,
+    isDefault: Boolean(f.isDefault),
+    headKeywords: Array.isArray(f.headKeywords) ? f.headKeywords : [],
+  }));
 
   // ২ দশমিক স্থান পর্যন্ত নির্ভুলভাবে রাউন্ডিং হেল্পার (IEEE-754 ফ্লোটিং পয়েন্ট ত্রুটি রোধে)
   const round2 = (val) =>
@@ -669,67 +625,18 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
     if (Array.isArray(items)) {
       for (const item of items) {
         const head = String(item?.head || "");
-        if (
-          head.includes("৮০৪") ||
-          head.includes("804") ||
-          head.includes("এয়াতিম") ||
-          head.includes("ইয়াতিম") ||
-          head.includes("অরফান")
-        ) {
-          const f = INITIAL_FUNDS.find(
-            (x) => x.accountNumber === "19071210000804",
-          );
+        const matchedFund = INITIAL_FUNDS.find(
+          (f) =>
+            !f.isDefault &&
+            Array.isArray(f.headKeywords) &&
+            f.headKeywords.some((kw) => head.includes(kw)),
+        );
+        if (matchedFund) {
           return {
-            accountNumber: f.accountNumber,
-            fundKey: f.fundKey,
-            fundName: f.name,
-            fundNameBn: f.nameBn,
-          };
-        }
-        if (
-          head.includes("৬৭৫") ||
-          head.includes("675") ||
-          head.includes("যাকাত")
-        ) {
-          const f = INITIAL_FUNDS.find(
-            (x) => x.accountNumber === "19071210000675",
-          );
-          return {
-            accountNumber: f.accountNumber,
-            fundKey: f.fundKey,
-            fundName: f.name,
-            fundNameBn: f.nameBn,
-          };
-        }
-        if (
-          head.includes("৬৭৪") ||
-          head.includes("674") ||
-          head.includes("ডোনেশন") ||
-          head.includes("সাদাকাহ")
-        ) {
-          const f = INITIAL_FUNDS.find(
-            (x) => x.accountNumber === "19071210000674",
-          );
-          return {
-            accountNumber: f.accountNumber,
-            fundKey: f.fundKey,
-            fundName: f.name,
-            fundNameBn: f.nameBn,
-          };
-        }
-        if (
-          head.includes("৬৭৩") ||
-          head.includes("673") ||
-          head.includes("ফিউচার")
-        ) {
-          const f = INITIAL_FUNDS.find(
-            (x) => x.accountNumber === "19071213000673",
-          );
-          return {
-            accountNumber: f.accountNumber,
-            fundKey: f.fundKey,
-            fundName: f.name,
-            fundNameBn: f.nameBn,
+            accountNumber: matchedFund.accountNumber,
+            fundKey: matchedFund.fundKey,
+            fundName: matchedFund.name,
+            fundNameBn: matchedFund.nameBn,
           };
         }
       }
@@ -1486,7 +1393,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
               {
                 $match: {
                   status: { $ne: "pending" },
-                  month: { $gte: "2026-10" },
+                  month: { $gte: FINANCE_OPENING_MONTH },
                 },
               },
               {
@@ -1502,7 +1409,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
               {
                 $match: buildDirectExpenseFilter({
                   status: { $ne: "pending" },
-                  month: { $gte: "2026-10" },
+                  month: { $gte: FINANCE_OPENING_MONTH },
                 }),
               },
               {
@@ -1513,7 +1420,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
               },
             ])
             .toArray(),
-          getAdvanceCashOutflowByFund({ $gte: "2026-10" }),
+          getAdvanceCashOutflowByFund({ $gte: FINANCE_OPENING_MONTH }),
         ]);
 
       const incomeMap = {};
@@ -1718,7 +1625,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
 
       for (const fund of targetFunds) {
         const accNo = fund.accountNumber;
-        const anchorMonth = fund.openingMonth || "2026-10";
+        const anchorMonth = fund.openingMonth || FINANCE_OPENING_MONTH;
         const initialSeed = round2(fund.openingBalance);
 
         let fundOpening = 0;
@@ -1894,7 +1801,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
           name: fund.name,
           nameBn: fund.nameBn,
           initialOpeningBalance: initialSeed,
-          openingDate: fund.openingDate || "2026-10-01",
+          openingDate: fund.openingDate || FINANCE_OPENING_DATE,
           openingMonth: anchorMonth,
           openingBalance: fundOpening,
           totalIncome: fIncome,
@@ -2041,7 +1948,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
       ]);
       const activeMonths = Array.from(
         new Set([
-          "2026-10",
+          FINANCE_OPENING_MONTH,
           ...activeIncomeMonths,
           ...activeExpenseMonths,
           ...activeAdvanceIssueMonths,
@@ -3438,7 +3345,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
       // Compute rolling opening balance across target funds (direct expenses + net advance cash flow)
       let openingBalance = 0;
       for (const fund of targetFunds) {
-        const anchorMonth = fund.openingMonth || "2026-10";
+        const anchorMonth = fund.openingMonth || FINANCE_OPENING_MONTH;
         const seed = round2(fund.openingBalance);
         if (targetMonth >= anchorMonth) {
           let priorNet = 0;

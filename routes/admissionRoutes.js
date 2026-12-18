@@ -337,7 +337,10 @@ function admissionRoutes(collections, helpers) {
       const { _id, createdAt, updatedAt, ...updateData } = req.body;
 
       if (updateData.sessionYear) {
-        updateData.sessionYear = sanitizeYear(updateData.sessionYear, "২০২৬");
+        updateData.sessionYear = sanitizeYear(
+          updateData.sessionYear,
+          institutionConfig.academics.currentSessionBn,
+        );
       }
 
       const result = await admissionCollection.updateOne(

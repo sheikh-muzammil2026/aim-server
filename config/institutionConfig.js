@@ -2,8 +2,8 @@
  * ==============================================================================
  * CENTRALIZED BACKEND INSTITUTION CONFIGURATION (White-Label Template)
  * ==============================================================================
- * Configure per-madrasah backend settings via environment variables or by editing
- * the defaults below. Eliminates hardcoded institution strings across aim-server.
+ * Single source of truth for all non-secret backend institution settings.
+ * Only environment-specific secrets and runtime URLs live in `.env`.
  * ==============================================================================
  */
 
@@ -15,71 +15,125 @@ const parseCsv = (raw, fallback = []) => {
     .filter(Boolean);
 };
 
+const dbName = process.env.MONGODB_DB_NAME || "aimhabiganj";
+
 const institutionConfig = {
-  dbName: process.env.MONGODB_DB_NAME || "aimhabiganj",
+  dbName,
 
   name: {
-    bn: process.env.INSTITUTION_NAME_BN || "আস-সালাম আইডিয়াল মাদরাসা",
-    en: process.env.INSTITUTION_NAME_EN || "As-Salam Ideal Madrasah",
-    ar: process.env.INSTITUTION_NAME_AR || "مدرسة السلام النموذجية",
-    short: process.env.INSTITUTION_SHORT || "AIM",
-    shortBn: process.env.INSTITUTION_SHORT_BN || "এইম",
-    fullBn:
-      process.env.INSTITUTION_FULL_BN ||
-      "আস-সালাম আইডিয়াল মাদরাসা (এইম)",
-    fullEn:
-      process.env.INSTITUTION_FULL_EN ||
-      "As-Salam Ideal Madrasah (AIM)",
+    bn: "আস-সালাম আইডিয়াল মাদরাসা",
+    en: "As-Salam Ideal Madrasah",
+    ar: "مدرسة السلام النموذجية",
+    short: "AIM",
+    shortBn: "এইম",
+    fullBn: "আস-সালাম আইডিয়াল মাদরাসা (এইম)",
+    fullEn: "As-Salam Ideal Madrasah (AIM)",
   },
 
   address: {
-    bn:
-      process.env.INSTITUTION_ADDRESS_BN ||
-      "দক্ষিণ শ্যামলী, হবিগঞ্জ সদর, হবিগঞ্জ, সিলেট, বাংলাদেশ।",
-    en:
-      process.env.INSTITUTION_ADDRESS_EN ||
-      "Dakshin Shyamoli, Habiganj Sadar, Habiganj, Sylhet, Bangladesh.",
-    shortBn: process.env.INSTITUTION_SHORT_ADDRESS_BN || "হবিগঞ্জ, বাংলাদেশ",
-    campusAddressBn:
-      process.env.INSTITUTION_CAMPUS_ADDRESS_BN ||
-      "হবিগঞ্জ সদর, হবিগঞ্জ, বাংলাদেশ",
+    bn: "দক্ষিণ শ্যামলী, হবিগঞ্জ সদর, হবিগঞ্জ, সিলেট, বাংলাদেশ।",
+    en: "Dakshin Shyamoli, Habiganj Sadar, Habiganj, Sylhet, Bangladesh.",
+    shortBn: "হবিগঞ্জ, বাংলাদেশ",
+    campusAddressBn: "হবিগঞ্জ সদর, হবিগঞ্জ, বাংলাদেশ",
   },
 
   contacts: {
-    phone: process.env.INSTITUTION_PHONE || "01748-868161",
-    email: process.env.INSTITUTION_EMAIL || "aimhabiganj@gmail.com",
-    noReplyEmail:
-      process.env.SMTP_NO_REPLY || "no-reply@aimhabiganj.edu.bd",
-    website: process.env.INSTITUTION_WEBSITE || "https://aimhabiganj.com",
+    phone: "01748-868161",
+    email: "aimhabiganj@gmail.com",
+    noReplyEmail: "no-reply@aimhabiganj.edu.bd",
+    website: "https://aimhabiganj.com",
+    portalEmailDomain:
+      process.env.PORTAL_EMAIL_DOMAIN || `portal.${dbName}.local`,
   },
 
   branding: {
-    primaryColor: process.env.BRAND_PRIMARY_COLOR || "#0D47A1",
-    primaryDarkColor: process.env.BRAND_PRIMARY_DARK_COLOR || "#082C66",
-    accentColor: process.env.BRAND_ACCENT_COLOR || "#2196F3",
-    surfaceTintColor: process.env.BRAND_SURFACE_TINT_COLOR || "#E3F2FD",
+    primaryColor: "#0D47A1",
+    primaryDarkColor: "#082C66",
+    accentColor: "#2196F3",
+    surfaceTintColor: "#E3F2FD",
+  },
+
+  assets: {
+    principalSignature: "/principle's_signature.jpg",
+    controllerSignature: "/principle's_signature.jpg",
+  },
+
+  uploads: {
+    cloudinaryRootFolder: "uploads",
+  },
+
+  finance: {
+    openingDate: "2026-10-01",
+    openingMonth: "2026-10",
+    defaultAccountNumber: "19071310000015",
+    funds: [
+      {
+        fundKey: "general_fund",
+        nameSuffix: "",
+        nameBn: "জেনারেল ব্যাংক হিসাব-১৫",
+        accountNumber: "19071310000015",
+        openingBalance: 25069.02,
+        isActive: true,
+        isDefault: true,
+        headKeywords: ["১৫", "জেনারেল"],
+      },
+      {
+        fundKey: "future_fund",
+        nameSuffix: "(Future Fund)",
+        nameBn: "ফিউচার ফান্ড ব্যাংক হিসাব-৬৭৩",
+        accountNumber: "19071213000673",
+        openingBalance: 38220.52,
+        isActive: true,
+        isDefault: false,
+        headKeywords: ["৬৭৩", "673", "ফিউচার"],
+      },
+      {
+        fundKey: "donation_fund",
+        nameSuffix: "(Donation Fund)",
+        nameBn: "ডোনেশন ফান্ড ব্যাংক হিসাব-৬৭৪",
+        accountNumber: "19071210000674",
+        openingBalance: 202892.51,
+        isActive: true,
+        isDefault: false,
+        headKeywords: ["৬৭৪", "674", "ডোনেশন", "সাদাকাহ"],
+      },
+      {
+        fundKey: "zakath_fund",
+        nameSuffix: "(Zakath Fund)",
+        nameBn: "যাকাত ফান্ড ব্যাংক হিসাব-৬৭৫",
+        accountNumber: "19071210000675",
+        openingBalance: 9371.1,
+        isActive: true,
+        isDefault: false,
+        headKeywords: ["৬৭৫", "675", "যাকাত"],
+      },
+      {
+        fundKey: "yeatim_fund",
+        nameSuffix: "(Yeatim Fund)",
+        nameBn: "এয়াতিম ফান্ড ব্যাংক হিসাব-৮০৪",
+        accountNumber: "19071210000804",
+        openingBalance: 169479.47,
+        isActive: true,
+        isDefault: false,
+        headKeywords: ["৮০৪", "804", "এয়াতিম", "ইয়াতিম", "অরফান"],
+      },
+    ],
   },
 
   campus: {
-    latitude: parseFloat(process.env.MADRASA_LAT || "24.381197"),
-    longitude: parseFloat(process.env.MADRASA_LNG || "91.416974"),
-    radiusMeters: parseFloat(process.env.MADRASA_RADIUS || "200"),
-    maxAllowedAccuracyMeters: parseFloat(
-      process.env.MADRASA_MAX_ACCURACY || "500"
-    ),
-    accuracyToleranceMeters: parseFloat(
-      process.env.MADRASA_ACCURACY_TOLERANCE || "50"
-    ),
-    nameBn:
-      process.env.INSTITUTION_CAMPUS_NAME_BN ||
-      "আস-সালাম আইডিয়াল মাদরাসা (AIM) ক্যাম্পাস",
-    timezone: process.env.INSTITUTION_TIMEZONE || "Asia/Dhaka",
+    latitude: 24.381197,
+    longitude: 91.416974,
+    radiusMeters: 200,
+    maxAllowedAccuracyMeters: 500,
+    accuracyToleranceMeters: 50,
+    nameBn: "আস-সালাম আইডিয়াল মাদরাসা (AIM) ক্যাম্পাস",
+    timezone: "Asia/Dhaka",
   },
 
   academics: {
-    currentSessionBn: process.env.ACADEMIC_YEAR_BN || "২০২৬",
-    currentSessionEn: process.env.ACADEMIC_YEAR_EN || "2026",
-    defaultExamNameBn: process.env.DEFAULT_EXAM_NAME_BN || "২য় সাময়িক পরীক্ষা",
+    currentSessionBn: "২০২৬",
+    currentSessionEn: "2026",
+    defaultExamNameBn: "২য় সাময়িক পরীক্ষা",
     strictClassOrder: [
       "প্লে",
       "নার্সারি",
@@ -101,6 +155,21 @@ const institutionConfig = {
     ],
   },
 
+  assistant: {
+    chatModel: "gemini-2.5-flash",
+    featuresBn:
+      "ইসলামিক শিক্ষা ও সাধারণ শিক্ষার এক অপূর্ব সমন্বয়। সিসিটিভি ক্যামেরা সমৃদ্ধ ক্লাসরুম, ডিজিটাল আইডি কার্ড, এডমিট কার্ড, অনলাইন রেজাল্ট ও সীট প্ল্যান।",
+    departmentsBn: [
+      "প্রি-হিফজ বিভাগ: কায়দা/আমপারা, নাজেরা।",
+      "হিফজ বিভাগ: সবক, শুনানি।",
+      "একাডেমিক বিভাগ: প্রাক-প্রাথমিক (প্লে, নার্সারি), প্রাথমিক (১ম-৫ম), মাধ্যমিক (৬ষ্ঠ-১০ম)।",
+    ],
+    coCurricularBn:
+      "ক্বিরাত, হামদ-নাত, বক্তৃতা ও বিতর্ক প্রশিক্ষণ, শারীরিক ব্যায়াম ও খেলাধুলা।",
+    admissionProcessBn:
+      "ভর্তি পরীক্ষার মাধ্যমে মেধা মূল্যায়ন করে ভর্তি নেওয়া হয়। অনলাইন ভর্তি ফরম সাইট থেকেই পূরণ করা যায়।",
+  },
+
   cors: {
     allowedOrigins: parseCsv(process.env.CORS_ALLOWED_ORIGINS, [
       "http://localhost:3000",
@@ -109,10 +178,7 @@ const institutionConfig = {
       "https://aimhabiganj.com",
       "https://www.aimhabiganj.com",
     ]),
-    allowedDomainSuffixes: parseCsv(process.env.CORS_ALLOWED_SUFFIXES, [
-      ".aimhabiganj.com",
-      ".vercel.app",
-    ]),
+    allowedDomainSuffixes: [".aimhabiganj.com", ".vercel.app"],
   },
 };
 
