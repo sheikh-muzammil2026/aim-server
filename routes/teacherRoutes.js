@@ -37,6 +37,10 @@ const {
   findPreviousUnresolvedAbsences,
   buildMonthlyTeacherSheets,
 } = require("../utils/teacherAttendanceService");
+const {
+  toEnglishDigits,
+  validateLeaveApplicationForAttendance,
+} = require("../utils/leaveSummaryHelper");
 
 function teacherRoutes(collections, authHelpers = {}) {
   const router = express.Router();
@@ -46,6 +50,7 @@ function teacherRoutes(collections, authHelpers = {}) {
     usersCollection,
     offDaysCollection,
     teacherLeavesCollection,
+    leaveApplicationsCollection,
   } = collections;
   const getAuthUser = authHelpers?.getAuthUser;
 
@@ -1182,29 +1187,29 @@ function teacherRoutes(collections, authHelpers = {}) {
         });
       }
 
-      const applicationNo = String(body.applicationNo || "").trim();
-      const approvedDays = parseInt(body.approvedDays ?? "0", 10);
-      const unapprovedDays = parseInt(body.unapprovedDays ?? "0", 10);
-      const remarks = String(body.remarks || body.reason || "").trim();
+      const applicationNo = toEnglishDigits(
+        String(body.applicationNo || "").trim(),
+      );
 
-      if (!applicationNo) {
-        return res.status(400).json({
+      // Strict DB verification against the teacher's next unused approved application_no
+      const appCheck = await validateLeaveApplicationForAttendance({
+        leaveApplicationsCollection,
+        teacherEmail: user.email,
+        applicationNo,
+      });
+
+      if (!appCheck.valid) {
+        return res.status(appCheck.statusCode || 400).json({
           success: false,
-          message: "ছুটির আবেদন নম্বর (Application No.) প্রদান করা বাধ্যতামূলক।",
+          message: appCheck.message,
+          expectedApplicationNo: appCheck.expectedApplicationNo || null,
         });
       }
 
-      if (
-        !Number.isFinite(approvedDays) ||
-        approvedDays < 0 ||
-        !Number.isFinite(unapprovedDays) ||
-        unapprovedDays < 0
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "অনুমোদিত ও অননুমোদিত দিন সংখ্যা ঋণাত্মক হতে পারবে না।",
-        });
-      }
+      const verifiedApp = appCheck.application;
+      const remarks = String(
+        verifiedApp.reason || verifiedApp.adminRemarks || "",
+      ).trim();
 
       const category = getTeacherCategory(user.designation);
       const { dateStr: todayStr } = getDhakaTime();
@@ -1231,27 +1236,27 @@ function teacherRoutes(collections, authHelpers = {}) {
       }
 
       const missingDates = absenceStatus.missingDates;
-      if (approvedDays + unapprovedDays !== missingDates.length) {
-        return res.status(400).json({
-          success: false,
-          message: `অনুমোদিত দিন (${approvedDays}) + অননুমোদিত দিন (${unapprovedDays}) এর যোগফল অবশ্যই অনুপস্থিত মোট দিন (${missingDates.length})-এর সমান হতে হবে।`,
-          missingDates,
-          missingCount: missingDates.length,
-        });
-      }
+      // Derive approved & unapproved day counts strictly from the verified DB application
+      const dbApprovedRaw = Math.max(
+        0,
+        Number(verifiedApp.approvedDays ?? verifiedApp.totalDays ?? 0),
+      );
+      const approvedDays = Math.min(dbApprovedRaw, missingDates.length);
+      const unapprovedDays = Math.max(0, missingDates.length - approvedDays);
 
       const leaveDates = missingDates.slice(0, approvedDays);
       const absentDates = missingDates.slice(approvedDays);
 
       const now = new Date();
       const resolutionDoc = {
+        leaveApplicationId: verifiedApp._id,
         teacherEmail: user.email,
         teacherName: user.name,
         teacherId: user.id,
         teacherDesignation: user.designation,
         category,
         leaveType: "absence_resolution",
-        applicationNo,
+        applicationNo: verifiedApp.application_no,
         approvedDays,
         unapprovedDays,
         startDate: missingDates[0],
@@ -1266,6 +1271,21 @@ function teacherRoutes(collections, authHelpers = {}) {
 
       const insertRes = await teacherLeavesCollection.insertOne(resolutionDoc);
       const resolutionIdStr = insertRes.insertedId.toString();
+
+      // Mark the approved leave application as consumed in attendance
+      if (leaveApplicationsCollection && ObjectId.isValid(verifiedApp._id)) {
+        await leaveApplicationsCollection.updateOne(
+          { _id: new ObjectId(verifiedApp._id) },
+          {
+            $set: {
+              isUsedInAttendance: true,
+              usedInAttendanceAt: now,
+              attendanceResolutionId: resolutionIdStr,
+              updatedAt: now,
+            },
+          },
+        );
+      }
 
       // Mark approved days as LEAVE
       for (const dt of leaveDates) {

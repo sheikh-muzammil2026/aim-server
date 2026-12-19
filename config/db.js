@@ -84,6 +84,7 @@ async function connectDB() {
     ),
     auditLogsCollection: database.collection("audit_logs"),
     certificatesCollection: database.collection("certificates"),
+    leaveApplicationsCollection: database.collection("leave_applications"),
   };
 
   // ডুপ্লিকেট মার্কস রোধে ইউনিক কম্পাউন্ড ইনডেক্স নিশ্চিত করা
@@ -116,6 +117,31 @@ async function connectDB() {
     .createIndex(
       { teacherEmail: 1, date: 1 },
       { name: "idx_teacher_attendance_email_date" },
+    )
+    .catch(() => {});
+
+  // শিক্ষক ছুটির আবেদন (leave_applications) ইউনিক ও সার্চ ইনডেক্স
+  collections.leaveApplicationsCollection
+    .createIndex(
+      { application_no: 1 },
+      { unique: true, sparse: true, name: "unique_leave_application_no" },
+    )
+    .catch((idxErr) => {
+      console.warn(
+        "Leave application_no unique index warning:",
+        idxErr?.message || idxErr,
+      );
+    });
+  collections.leaveApplicationsCollection
+    .createIndex(
+      { teacherEmail: 1, year: 1, status: 1 },
+      { name: "idx_leave_apps_teacher_year_status" },
+    )
+    .catch(() => {});
+  collections.leaveApplicationsCollection
+    .createIndex(
+      { status: 1, createdAt: -1 },
+      { name: "idx_leave_apps_status_created" },
     )
     .catch(() => {});
 
