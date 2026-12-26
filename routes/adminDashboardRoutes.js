@@ -1,5 +1,12 @@
 const express = require("express");
 const institutionConfig = require("../config/institutionConfig");
+const {
+  getDayOfWeekFromDateStr,
+  getTeacherCategory,
+  isWeeklyOffDay,
+} = require("../utils/attendanceConfig");
+const { getOffDayForDate } = require("../utils/offDayHelpers");
+const { hasCheckedInOnRecord } = require("../utils/teacherAttendanceService");
 
 const EN_TO_BN = {
   0: "০",
@@ -63,10 +70,12 @@ function adminDashboardRoutes(collections, authHelpers, database) {
         pendingStudentsCount,
         pendingAdmissionsCount,
         classDistributionAgg,
-        teachersCount,
+        teachersList,
+        teacherUsersList,
         staffCount,
         teacherAttToday,
         staffAttToday,
+        todayInstOffDay,
         recentAttendanceList,
         todayIncomesAgg,
         todayExpensesAgg,
@@ -137,13 +146,34 @@ function adminDashboardRoutes(collections, authHelpers, database) {
           .toArray(),
 
         // 2. Teachers & Staff
-        db.collection("teachers").countDocuments({}),
+        db.collection("teachers").find({}, { projection: { email: 1, designation: 1 } }).toArray(),
+        db
+          .collection("user")
+          .find(
+            {
+              $or: [
+                { role: { $regex: /(teacher|residential|hifz|admin)/i } },
+                { permissions: "teacher" },
+              ],
+            },
+            { projection: { email: 1, designation: 1, role: 1 } },
+          )
+          .toArray()
+          .catch(() => []),
         db.collection("staff").countDocuments({}),
         db.collection("teacherattendance").find({ date: todayStr }).toArray(),
         db.collection("staffattendance").find({ date: todayStr }).toArray(),
+        getOffDayForDate(db.collection("attendance_off_days"), todayStr),
         db
           .collection("teacherattendance")
-          .find({})
+          .find({
+            $or: [
+              { checkInTime: { $ne: null } },
+              { "shifts.shift1.checkInTime": { $ne: null } },
+              { "shifts.shift2.checkInTime": { $ne: null } },
+              { "shifts.shift3.checkInTime": { $ne: null } },
+            ],
+          })
           .sort({ date: -1, _id: -1 })
           .limit(15)
           .toArray(),
@@ -275,21 +305,76 @@ function adminDashboardRoutes(collections, authHelpers, database) {
         }
       });
 
-      // Attendance metrics
+      // Attendance metrics (unified teacher catalog + actual check-ins only + off-day aware)
+      const unifiedTeacherEmails = new Map();
+      for (const t of teachersList) {
+        const em = String(t.email || "").trim().toLowerCase();
+        const cat = getTeacherCategory(t.designation || "");
+        unifiedTeacherEmails.set(em || String(t._id), cat);
+      }
+      for (const u of teacherUsersList) {
+        const em = String(u.email || "").trim().toLowerCase();
+        if (em && !unifiedTeacherEmails.has(em)) {
+          unifiedTeacherEmails.set(em, getTeacherCategory(u.designation || u.role || ""));
+        }
+      }
+      const teachersCount = unifiedTeacherEmails.size;
       const totalStaffFaculty = teachersCount + staffCount;
-      const todayPresentCount = teacherAttToday.length + staffAttToday.length;
+
+      const checkedInTeachersMap = new Map();
+      for (const t of teacherAttToday) {
+        if (!hasCheckedInOnRecord(t)) continue;
+        const key = String(t.teacherEmail || t._id || "").trim().toLowerCase();
+        if (!checkedInTeachersMap.has(key)) {
+          checkedInTeachersMap.set(key, t);
+        }
+      }
+      const checkedInTeachersToday = Array.from(checkedInTeachersMap.values());
+
+      const checkedInStaffMap = new Map();
+      for (const s of staffAttToday) {
+        if (!s?.checkInTime) continue;
+        const key = String(s.staffEmail || s.staffId || s._id || "").trim().toLowerCase();
+        if (!checkedInStaffMap.has(key)) {
+          checkedInStaffMap.set(key, s);
+        }
+      }
+      const checkedInStaffToday = Array.from(checkedInStaffMap.values());
+
+      const todayPresentCount =
+        checkedInTeachersToday.length + checkedInStaffToday.length;
       let todayLateCount = 0;
-      teacherAttToday.forEach((t) => {
-        if (t.checkInStatus === "Late") todayLateCount++;
+      checkedInTeachersToday.forEach((t) => {
+        const shiftVals = t.shifts
+          ? Object.values(t.shifts).filter((s) => Boolean(s?.checkInTime))
+          : [];
+        const isLate =
+          shiftVals.length > 0
+            ? shiftVals.some((s) => s.checkInStatus === "Late")
+            : t.checkInStatus === "Late";
+        if (isLate) todayLateCount++;
       });
-      staffAttToday.forEach((s) => {
+      checkedInStaffToday.forEach((s) => {
         if (s.checkInStatus === "Late") todayLateCount++;
       });
 
-      const todayAbsentCount = Math.max(0, totalStaffFaculty - todayPresentCount);
+      // Compute expected working faculty today (excluding institutional off-day & Friday weekly off)
+      let expectedFacultyToday = 0;
+      if (!todayInstOffDay) {
+        const isFri = getDayOfWeekFromDateStr(todayStr) === 5;
+        for (const cat of unifiedTeacherEmails.values()) {
+          if (!isWeeklyOffDay(cat, todayStr)) expectedFacultyToday++;
+        }
+        if (!isFri) expectedFacultyToday += staffCount;
+      }
+
+      const todayAbsentCount = todayInstOffDay
+        ? 0
+        : Math.max(0, expectedFacultyToday - todayPresentCount);
+      const denominator = expectedFacultyToday > 0 ? expectedFacultyToday : totalStaffFaculty;
       const attendancePercentage =
-        totalStaffFaculty > 0
-          ? Math.round((todayPresentCount / totalStaffFaculty) * 100)
+        denominator > 0
+          ? Math.min(100, Math.round((todayPresentCount / denominator) * 100))
           : 0;
 
       // Finance calculations
@@ -381,11 +466,11 @@ function adminDashboardRoutes(collections, authHelpers, database) {
               percentage: attendancePercentage,
             },
             todayRecords:
-              teacherAttToday.length > 0
-                ? teacherAttToday.slice(0, 15)
+              checkedInTeachersToday.length > 0
+                ? checkedInTeachersToday.slice(0, 15)
                 : recentAttendanceList.slice(0, 15),
             isUsingRecentAttendanceFallback:
-              teacherAttToday.length === 0 && recentAttendanceList.length > 0,
+              checkedInTeachersToday.length === 0 && recentAttendanceList.length > 0,
           },
           finance: {
             today: {

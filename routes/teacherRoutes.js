@@ -32,6 +32,7 @@ const {
 } = require("../utils/offDayHelpers");
 const {
   hasCheckedInOnRecord,
+  pickPreferredAttendanceRecord,
   isLeaveRecord,
   resolveAdvanceLeaveDates,
   findPreviousUnresolvedAbsences,
@@ -118,7 +119,7 @@ function teacherRoutes(collections, authHelpers = {}) {
         });
       }
 
-      const cleanEmail = String(email).trim();
+      const cleanEmail = String(email).trim().toLowerCase();
       const cleanTeacherId = teacherId !== undefined ? String(teacherId).trim() : undefined;
 
       if (cleanTeacherId) {
@@ -1384,7 +1385,7 @@ function teacherRoutes(collections, authHelpers = {}) {
   router.post("/api/attendance/check-in", async (req, res) => {
     try {
       const body = req.body || {};
-      const { lat, lng, mockInPremises } = body;
+      const { lat, lng, accuracy } = body;
 
       const user = await getAuthTeacher(req, body);
       if (!user) {
@@ -1438,7 +1439,7 @@ function teacherRoutes(collections, authHelpers = {}) {
         });
       }
 
-      if (lat === undefined || lng === undefined) {
+      if (lat === undefined || lng === undefined || lat === null || lng === null) {
         return res.status(400).json({
           success: false,
           message: "ডিভাইসের অবস্থান (Latitude ও Longitude) প্রয়োজন।",
@@ -1447,17 +1448,46 @@ function teacherRoutes(collections, authHelpers = {}) {
 
       const effectiveLat = Number(lat);
       const effectiveLng = Number(lng);
+      const effectiveAccuracy =
+        Number.isFinite(Number(accuracy)) && Number(accuracy) > 0
+          ? Math.round(Number(accuracy))
+          : 0;
 
-      if (!mockInPremises) {
-        const geofenceResult = isWithinMadrasaGeofence(effectiveLat, effectiveLng);
-        if (!geofenceResult.isInside) {
-          return res.status(403).json({
-            success: false,
-            message: "You must be inside the madrasa premises to submit attendance.",
-            distance: geofenceResult.distance,
-            threshold: geofenceResult.threshold,
-          });
-        }
+      if (
+        effectiveAccuracy > 0 &&
+        MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS &&
+        effectiveAccuracy > MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: `আপনার ডিভাইসের GPS সংকেত অত্যন্ত দুর্বল (Accuracy: ±${effectiveAccuracy} মিটার)। অনুগ্রহ করে খোলা স্থানে গিয়ে পুনরায় লোকেশন রিফ্রেশ করুন।`,
+          accuracy: effectiveAccuracy,
+        });
+      }
+
+      const geofenceResult = isWithinMadrasaGeofence(
+        effectiveLat,
+        effectiveLng,
+        MADRASA_LOCATION.RADIUS_METERS,
+        effectiveAccuracy,
+      );
+
+      if (!geofenceResult.isValidCoords) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "অবৈধ GPS স্থানাঙ্ক শনাক্ত হয়েছে। অনুগ্রহ করে পুনরায় লোকেশন রিফ্রেশ করুন।",
+        });
+      }
+
+      if (!geofenceResult.isInside) {
+        return res.status(403).json({
+          success: false,
+          message:
+            "হাজিরা দিতে আপনাকে অবশ্যই মাদরাসা ক্যাম্পাসের ভেতরে অবস্থান করতে হবে।",
+          distance: geofenceResult.distance,
+          accuracy: effectiveAccuracy,
+        });
       }
 
       let checkInStatus = "On Time";
@@ -1483,10 +1513,18 @@ function teacherRoutes(collections, authHelpers = {}) {
         });
       }
 
-      const existing = await teacherAttendanceCollection.findOne({
-        teacherEmail: user.email,
-        date: dateStr,
-      });
+      const escapedEmail = user.email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const emailRegex = new RegExp(`^${escapedEmail}$`, "i");
+      const existingDocs = await teacherAttendanceCollection
+        .find({
+          teacherEmail: { $regex: emailRegex },
+          date: dateStr,
+        })
+        .toArray();
+      const existing = existingDocs.reduce(
+        (acc, doc) => pickPreferredAttendanceRecord(acc, doc),
+        null,
+      );
 
       if (!isMultiShift) {
         // Case A: Non-Residential Teacher (Single-shift)
@@ -1507,12 +1545,15 @@ function teacherRoutes(collections, authHelpers = {}) {
           date: dateStr,
           status: checkInStatus === "Late" ? "LATE" : "PRESENT",
           isLeave: false,
+          unapprovedAbsent: false,
           checkInTime: now.toISOString(),
           checkInStatus: checkInStatus, // 'On Time' | 'Late'
           checkInComment: checkInComment || null,
           checkInLocation: {
             lat: effectiveLat,
             lng: effectiveLng,
+            accuracy: effectiveAccuracy,
+            distance: geofenceResult.distance,
           },
           checkOutTime: null,
           checkOutStatus: null,
@@ -1526,10 +1567,12 @@ function teacherRoutes(collections, authHelpers = {}) {
             { _id: existing._id },
             {
               $set: {
+                teacherEmail: user.email,
                 teacherDesignation: user.designation,
                 category,
                 status: attendanceDoc.status,
                 isLeave: false,
+                unapprovedAbsent: false,
                 checkInTime: attendanceDoc.checkInTime,
                 checkInStatus: attendanceDoc.checkInStatus,
                 checkInComment: attendanceDoc.checkInComment,
@@ -1585,9 +1628,11 @@ function teacherRoutes(collections, authHelpers = {}) {
         if (existing) {
           const updateFields = {
             [`shifts.${shiftId}`]: shiftRecord,
+            teacherEmail: user.email,
             teacherDesignation: user.designation,
             category,
             isLeave: false,
+            unapprovedAbsent: false,
             status:
               existing.checkInStatus === "Late" || checkInStatus === "Late"
                 ? "LATE"
@@ -1662,7 +1707,7 @@ function teacherRoutes(collections, authHelpers = {}) {
   router.post("/api/attendance/check-out", async (req, res) => {
     try {
       const body = req.body || {};
-      const { lat, lng, mockInPremises } = body;
+      const { lat, lng, accuracy } = body;
 
       const user = await getAuthTeacher(req, body);
       if (!user) {
@@ -1692,7 +1737,7 @@ function teacherRoutes(collections, authHelpers = {}) {
         });
       }
 
-      if (lat === undefined || lng === undefined) {
+      if (lat === undefined || lng === undefined || lat === null || lng === null) {
         return res.status(400).json({
           success: false,
           message: "ডিভাইসের অবস্থান (Latitude ও Longitude) প্রয়োজন।",
@@ -1701,17 +1746,46 @@ function teacherRoutes(collections, authHelpers = {}) {
 
       const effectiveLat = Number(lat);
       const effectiveLng = Number(lng);
+      const effectiveAccuracy =
+        Number.isFinite(Number(accuracy)) && Number(accuracy) > 0
+          ? Math.round(Number(accuracy))
+          : 0;
 
-      if (!mockInPremises) {
-        const geofenceResult = isWithinMadrasaGeofence(effectiveLat, effectiveLng);
-        if (!geofenceResult.isInside) {
-          return res.status(403).json({
-            success: false,
-            message: "You must be inside the madrasa premises to submit attendance.",
-            distance: geofenceResult.distance,
-            threshold: geofenceResult.threshold,
-          });
-        }
+      if (
+        effectiveAccuracy > 0 &&
+        MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS &&
+        effectiveAccuracy > MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: `আপনার ডিভাইসের GPS সংকেত অত্যন্ত দুর্বল (Accuracy: ±${effectiveAccuracy} মিটার)। অনুগ্রহ করে খোলা স্থানে গিয়ে পুনরায় লোকেশন রিফ্রেশ করুন।`,
+          accuracy: effectiveAccuracy,
+        });
+      }
+
+      const geofenceResult = isWithinMadrasaGeofence(
+        effectiveLat,
+        effectiveLng,
+        MADRASA_LOCATION.RADIUS_METERS,
+        effectiveAccuracy,
+      );
+
+      if (!geofenceResult.isValidCoords) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "অবৈধ GPS স্থানাঙ্ক শনাক্ত হয়েছে। অনুগ্রহ করে পুনরায় লোকেশন রিফ্রেশ করুন।",
+        });
+      }
+
+      if (!geofenceResult.isInside) {
+        return res.status(403).json({
+          success: false,
+          message:
+            "হাজিরা দিতে আপনাকে অবশ্যই মাদরাসা ক্যাম্পাসের ভেতরে অবস্থান করতে হবে।",
+          distance: geofenceResult.distance,
+          accuracy: effectiveAccuracy,
+        });
       }
 
       let checkOutStatus = "On Time";
@@ -1734,10 +1808,18 @@ function teacherRoutes(collections, authHelpers = {}) {
         });
       }
 
-      const existing = await teacherAttendanceCollection.findOne({
-        teacherEmail: user.email,
-        date: dateStr,
-      });
+      const escapedEmail = user.email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const emailRegex = new RegExp(`^${escapedEmail}$`, "i");
+      const existingDocs = await teacherAttendanceCollection
+        .find({
+          teacherEmail: { $regex: emailRegex },
+          date: dateStr,
+        })
+        .toArray();
+      const existing = existingDocs.reduce(
+        (acc, doc) => pickPreferredAttendanceRecord(acc, doc),
+        null,
+      );
 
       if (!isMultiShift) {
         // Case A: Regular Teacher (Single-shift)
@@ -1880,12 +1962,17 @@ function teacherRoutes(collections, authHelpers = {}) {
       const activeShiftIds = getActiveShiftIdsForDate(category, dateStr);
       const effectiveCheckInCutoff = getNonResidentialCheckInCutoff(dateStr);
 
-      const [attendanceRecord, instOffDay, absenceResolution, recentLeaves] =
+      const escapedEmail = user.email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const emailRegex = new RegExp(`^${escapedEmail}$`, "i");
+
+      const [todayDocs, instOffDay, absenceResolution, recentLeaves] =
         await Promise.all([
-          teacherAttendanceCollection.findOne({
-            teacherEmail: user.email,
-            date: dateStr,
-          }),
+          teacherAttendanceCollection
+            .find({
+              teacherEmail: { $regex: emailRegex },
+              date: dateStr,
+            })
+            .toArray(),
           getOffDayForDate(offDaysCollection, dateStr),
           findPreviousUnresolvedAbsences({
             teacherEmail: user.email,
@@ -1898,13 +1985,18 @@ function teacherRoutes(collections, authHelpers = {}) {
           }),
           teacherLeavesCollection
             ? teacherLeavesCollection
-                .find({ teacherEmail: user.email })
+                .find({ teacherEmail: { $regex: emailRegex } })
                 .sort({ createdAt: -1 })
                 .limit(10)
                 .toArray()
                 .catch(() => [])
             : Promise.resolve([]),
         ]);
+
+      const attendanceRecord = todayDocs.reduce(
+        (acc, doc) => pickPreferredAttendanceRecord(acc, doc),
+        null,
+      );
 
       const weeklyOff = isWeeklyOffDay(category, dateStr);
       const isOffDay = Boolean(instOffDay || weeklyOff);
@@ -1979,11 +2071,26 @@ function teacherRoutes(collections, authHelpers = {}) {
       }
 
       const limit = parseInt(req.query.limit || "30", 10);
-      const history = await teacherAttendanceCollection
-        .find({ teacherEmail: user.email })
+      const escapedEmail = user.email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const emailRegex = new RegExp(`^${escapedEmail}$`, "i");
+      const rawHistory = await teacherAttendanceCollection
+        .find({ teacherEmail: { $regex: emailRegex } })
         .sort({ date: -1, createdAt: -1 })
-        .limit(limit)
+        .limit(limit * 2)
         .toArray();
+
+      // Deduplicate by date preferring checked-in records
+      const historyByDate = new Map();
+      for (const rec of rawHistory) {
+        if (!rec?.date) continue;
+        historyByDate.set(
+          rec.date,
+          pickPreferredAttendanceRecord(historyByDate.get(rec.date), rec),
+        );
+      }
+      const history = Array.from(historyByDate.values())
+        .sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")))
+        .slice(0, limit);
 
       res.status(200).json({
         success: true,
@@ -2030,7 +2137,11 @@ function teacherRoutes(collections, authHelpers = {}) {
       const attendanceByEmail = new Map();
       attendanceLogs.forEach((log) => {
         if (log.teacherEmail) {
-          attendanceByEmail.set(log.teacherEmail.trim().toLowerCase(), log);
+          const key = log.teacherEmail.trim().toLowerCase();
+          attendanceByEmail.set(
+            key,
+            pickPreferredAttendanceRecord(attendanceByEmail.get(key), log),
+          );
         }
       });
 

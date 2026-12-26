@@ -121,8 +121,8 @@ const institutionConfig = {
   },
 
   campus: {
-    latitude: 24.381197,
-    longitude: 91.416974,
+    latitude: 24.3812,
+    longitude: 91.4170,
     radiusMeters: 200,
     maxAllowedAccuracyMeters: 500,
     accuracyToleranceMeters: 50,

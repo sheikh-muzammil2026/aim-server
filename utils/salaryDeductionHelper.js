@@ -164,7 +164,11 @@ function evaluateStaffMonthAttendance({
   const logByDate = new Map();
   for (const l of Array.isArray(logs) ? logs : []) {
     if (l?.date) {
-      logByDate.set(String(l.date).trim(), l);
+      const key = String(l.date).trim();
+      const prev = logByDate.get(key);
+      if (!prev || (!prev.checkInTime && l.checkInTime)) {
+        logByDate.set(key, l);
+      }
     }
   }
 
@@ -194,6 +198,11 @@ function evaluateStaffMonthAttendance({
     const weeklyOff = isWeeklyOffDay("non-residential", dateStr);
 
     if ((instOffDay || weeklyOff) && !hasCheckedIn) {
+      continue;
+    }
+
+    // Do not penalize an in-progress current day as unapproved ABSENT before check-in
+    if (todayStr && dateStr === todayStr && !hasCheckedIn && !isLeave) {
       continue;
     }
 

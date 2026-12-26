@@ -227,12 +227,15 @@ function staffRoutes(collections, authHelpers, database) {
       const safeMonth = Math.min(12, Math.max(1, reqMonth));
       const targetMonth = `${reqYear}-${String(safeMonth).padStart(2, "0")}`;
 
+      const escapedUserEmail = user.email
+        ? user.email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        : "";
       const attendanceFilter = {
         $or: [
-          ...(user.email
+          ...(escapedUserEmail
             ? [
                 {
-                  staffEmail: { $regex: new RegExp(`^${user.email}$`, "i") },
+                  staffEmail: { $regex: new RegExp(`^${escapedUserEmail}$`, "i") },
                   date: todayStr,
                 },
               ]
@@ -243,8 +246,8 @@ function staffRoutes(collections, authHelpers, database) {
 
       const monthlyFilter = {
         $or: [
-          ...(user.email
-            ? [{ staffEmail: { $regex: new RegExp(`^${user.email}$`, "i") } }]
+          ...(escapedUserEmail
+            ? [{ staffEmail: { $regex: new RegExp(`^${escapedUserEmail}$`, "i") } }]
             : []),
           ...(user.staffId ? [{ staffId: user.staffId }] : []),
         ],
@@ -400,9 +403,12 @@ function staffRoutes(collections, authHelpers, database) {
       const safeMonth = Math.min(12, Math.max(1, monthNum));
       const monthKey = `${yearNum}-${String(safeMonth).padStart(2, "0")}`;
 
+      const escapedUserEmail = user.email
+        ? user.email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        : "";
       const staffFilterOr = [
-        ...(user.email
-          ? [{ staffEmail: { $regex: new RegExp(`^${user.email}$`, "i") } }]
+        ...(escapedUserEmail
+          ? [{ staffEmail: { $regex: new RegExp(`^${escapedUserEmail}$`, "i") } }]
           : []),
         ...(user.staffId ? [{ staffId: user.staffId }] : []),
       ];
@@ -967,12 +973,15 @@ function staffRoutes(collections, authHelpers, database) {
       }
 
       const { dateStr } = getDhakaTime();
+      const escapedUserEmail = user.email
+        ? user.email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        : "";
       const queryFilter = {
         $or: [
-          ...(user.email
+          ...(escapedUserEmail
             ? [
                 {
-                  staffEmail: { $regex: new RegExp(`^${user.email}$`, "i") },
+                  staffEmail: { $regex: new RegExp(`^${escapedUserEmail}$`, "i") },
                   date: dateStr,
                 },
               ]
@@ -1027,10 +1036,13 @@ function staffRoutes(collections, authHelpers, database) {
       const { dateStr: todayStr } = getDhakaTime();
       const currentMonth = monthParam || todayStr.substring(0, 7);
 
+      const escapedUserEmail = user.email
+        ? user.email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        : "";
       const baseFilter = {
         $or: [
-          ...(user.email
-            ? [{ staffEmail: { $regex: new RegExp(`^${user.email}$`, "i") } }]
+          ...(escapedUserEmail
+            ? [{ staffEmail: { $regex: new RegExp(`^${escapedUserEmail}$`, "i") } }]
             : []),
           ...(user.staffId ? [{ staffId: user.staffId }] : []),
         ],
@@ -1371,17 +1383,37 @@ function staffRoutes(collections, authHelpers, database) {
         const totalWorkingDays = distinctDates.length || 0;
 
         const logsByStaffId = new Map();
+        const logsByEmail = new Map();
         logs.forEach((l) => {
-          const key = l.staffId || l.staffEmail || "";
-          if (!logsByStaffId.has(key)) logsByStaffId.set(key, []);
-          logsByStaffId.get(key).push(l);
+          const sidKey = String(l.staffId || "").trim().toLowerCase();
+          const emailKey = String(l.staffEmail || "").trim().toLowerCase();
+          if (sidKey) {
+            if (!logsByStaffId.has(sidKey)) logsByStaffId.set(sidKey, []);
+            logsByStaffId.get(sidKey).push(l);
+          }
+          if (emailKey) {
+            if (!logsByEmail.has(emailKey)) logsByEmail.set(emailKey, []);
+            logsByEmail.get(emailKey).push(l);
+          }
         });
 
         const summary = staffList.map((staff) => {
-          const staffLogs =
-            logsByStaffId.get(staff.staffId) ||
-            logsByStaffId.get(staff.email) ||
-            [];
+          const sidKey = String(staff.staffId || "").trim().toLowerCase();
+          const emailKey = String(staff.email || "").trim().toLowerCase();
+          const combined = [
+            ...(sidKey ? logsByStaffId.get(sidKey) || [] : []),
+            ...(emailKey ? logsByEmail.get(emailKey) || [] : []),
+          ];
+          // Deduplicate by date preferring checked-in records
+          const byDate = new Map();
+          for (const rec of combined) {
+            if (!rec?.date) continue;
+            const prev = byDate.get(rec.date);
+            if (!prev || (!prev.checkInTime && rec.checkInTime)) {
+              byDate.set(rec.date, rec);
+            }
+          }
+          const staffLogs = Array.from(byDate.values());
           const presentDays = staffLogs.filter((l) => !!l.checkInTime).length;
           const onTimeDays = staffLogs.filter(
             (l) => l.checkInStatus === "On Time",
@@ -1449,16 +1481,25 @@ function staffRoutes(collections, authHelpers, database) {
       ).length;
 
       const attendanceMap = new Map();
+      const setPreferred = (key, log) => {
+        if (!key) return;
+        const prev = attendanceMap.get(key);
+        if (!prev || (!prev.checkInTime && log.checkInTime)) {
+          attendanceMap.set(key, log);
+        }
+      };
       attendanceLogs.forEach((log) => {
-        if (log.staffId) attendanceMap.set(log.staffId, log);
+        if (log.staffId) setPreferred(`id:${String(log.staffId).trim().toLowerCase()}`, log);
         if (log.staffEmail)
-          attendanceMap.set(log.staffEmail.toLowerCase(), log);
+          setPreferred(`email:${String(log.staffEmail).trim().toLowerCase()}`, log);
       });
 
       const unifiedList = staffList.map((staff) => {
+        const sidKey = staff.staffId ? `id:${String(staff.staffId).trim().toLowerCase()}` : "";
+        const emailKey = staff.email ? `email:${String(staff.email).trim().toLowerCase()}` : "";
         const attendance =
-          attendanceMap.get(staff.staffId) ||
-          (staff.email ? attendanceMap.get(staff.email.toLowerCase()) : null);
+          (sidKey ? attendanceMap.get(sidKey) : null) ||
+          (emailKey ? attendanceMap.get(emailKey) : null);
         const hasCheckedIn = !!attendance?.checkInTime;
         const resolvedStatus = hasCheckedIn
           ? attendance.checkInStatus || "On Time"
@@ -1574,8 +1615,14 @@ function staffRoutes(collections, authHelpers, database) {
       const targetDate = date || todayStr;
       const now = new Date();
 
+      const cleanStaffEmail = String(body.staffEmail || "").trim().toLowerCase();
+      const matchOr = [{ staffId }];
+      if (cleanStaffEmail) {
+        const esc = cleanStaffEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        matchOr.push({ staffEmail: { $regex: new RegExp(`^${esc}$`, "i") } });
+      }
       const existing = await staffAttendanceCollection.findOne({
-        staffId,
+        $or: matchOr,
         date: targetDate,
       });
 
@@ -1583,7 +1630,12 @@ function staffRoutes(collections, authHelpers, database) {
         const updateDoc = {
           updatedAt: now,
         };
-        if (checkInStatus) updateDoc.checkInStatus = checkInStatus;
+        if (checkInStatus) {
+          updateDoc.checkInStatus = checkInStatus;
+          if (!existing.checkInTime && checkInStatus !== "Absent") {
+            updateDoc.checkInTime = now.toISOString();
+          }
+        }
         if (checkInComment !== undefined)
           updateDoc.checkInComment = checkInComment;
         if (checkOutStatus) {

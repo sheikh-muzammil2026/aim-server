@@ -27,6 +27,54 @@ function hasCheckedInOnRecord(doc) {
   return false;
 }
 
+/**
+ * Merges/picks the authoritative attendance record when multiple docs exist for
+ * the same (teacherEmail, date) — guarantees a placeholder LEAVE/ABSENT doc
+ * can never overwrite an actual Present/Late check-in.
+ */
+function pickPreferredAttendanceRecord(existing, incoming) {
+  if (!existing) return incoming;
+  if (!incoming) return existing;
+
+  const existingChecked = hasCheckedInOnRecord(existing);
+  const incomingChecked = hasCheckedInOnRecord(incoming);
+
+  if (existingChecked && !incomingChecked) return existing;
+  if (!existingChecked && incomingChecked) return incoming;
+
+  if (existingChecked && incomingChecked) {
+    const mergedShifts =
+      existing.shifts || incoming.shifts
+        ? { ...(existing.shifts || {}) }
+        : null;
+    if (mergedShifts && incoming.shifts && typeof incoming.shifts === "object") {
+      for (const [sKey, sVal] of Object.entries(incoming.shifts)) {
+        const prevShift = mergedShifts[sKey];
+        if (!prevShift || (!prevShift.checkInTime && sVal?.checkInTime)) {
+          mergedShifts[sKey] = sVal;
+        } else if (sVal?.checkOutTime && !prevShift.checkOutTime) {
+          mergedShifts[sKey] = { ...prevShift, ...sVal };
+        }
+      }
+    }
+    return {
+      ...existing,
+      ...incoming,
+      checkInTime: existing.checkInTime || incoming.checkInTime,
+      checkInStatus: existing.checkInStatus || incoming.checkInStatus,
+      checkOutTime: incoming.checkOutTime || existing.checkOutTime,
+      checkOutStatus: incoming.checkOutStatus || existing.checkOutStatus,
+      isLeave: false,
+      unapprovedAbsent: false,
+      ...(mergedShifts ? { shifts: mergedShifts } : {}),
+    };
+  }
+
+  // Neither has checked in: prefer LEAVE over ABSENT placeholder
+  if (isLeaveRecord(existing) && !isLeaveRecord(incoming)) return existing;
+  return incoming;
+}
+
 function isLeaveRecord(doc) {
   if (!doc) return false;
   return doc.status === "LEAVE" || doc.isLeave === true;
@@ -302,6 +350,7 @@ function buildMonthlyTeacherSheets({
 }) {
   const [yearNum, monthNum] = monthStr.split("-").map(Number);
   const daysInMonth = getDaysInMonth(yearNum, monthNum);
+  const dhakaNow = getDhakaTime();
 
   const logsByEmailDate = new Map();
   for (const log of attendanceLogs) {
@@ -310,7 +359,11 @@ function buildMonthlyTeacherSheets({
     if (!logsByEmailDate.has(emailLower)) {
       logsByEmailDate.set(emailLower, new Map());
     }
-    logsByEmailDate.get(emailLower).set(log.date, log);
+    const teacherMap = logsByEmailDate.get(emailLower);
+    teacherMap.set(
+      log.date,
+      pickPreferredAttendanceRecord(teacherMap.get(log.date), log),
+    );
   }
 
   const leaveMetaByEmailDate = new Map();
@@ -474,13 +527,21 @@ function buildMonthlyTeacherSheets({
           }
 
           let sStatus = dayStatus;
+          const shiftRuleObj = shiftRulesRef[sKey] || null;
+          const shiftWindowEndMinutes = shiftRuleObj
+            ? shiftRuleObj.checkOutEndHour * 60 + shiftRuleObj.checkOutEndMinute
+            : 24 * 60;
+          const isUpcomingShiftToday =
+            dateStr === todayStr &&
+            dhakaNow.minutesSinceMidnight <= shiftWindowEndMinutes;
+
           if (sLog && sLog.checkInTime) {
             sStatus = sLog.checkInStatus === "Late" ? "LATE" : "PRESENT";
           } else if (isOffDay) {
             sStatus = "OFF_DAY";
           } else if (isLeave) {
             sStatus = "LEAVE";
-          } else if (isFuture) {
+          } else if (isFuture || isUpcomingShiftToday) {
             sStatus = "FUTURE";
           } else {
             sStatus = "ABSENT";
@@ -668,6 +729,7 @@ function buildMonthlyTeacherSheets({
 
 module.exports = {
   hasCheckedInOnRecord,
+  pickPreferredAttendanceRecord,
   isLeaveRecord,
   isResolvedAbsentRecord,
   isWorkingDayForTeacher,

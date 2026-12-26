@@ -1,5 +1,6 @@
 const express = require("express");
 const institutionConfig = require("../config/institutionConfig");
+const { getDayOfWeekFromDateStr } = require("../utils/attendanceConfig");
 const { requireStudentOrParent } = require("../middleware/authMiddleware");
 const {
   extractStudentProfile,
@@ -445,11 +446,8 @@ function portalRoutes(collections, authHelpers, database) {
         else if (status === "absent") absentCount++;
         else if (status === "late") lateCount++;
 
-        const dateObj = session.date ? new Date(session.date) : null;
-        const dayName =
-          dateObj && !Number.isNaN(dateObj.getTime())
-            ? daysBn[dateObj.getDay()] || ""
-            : "";
+        const dow = session.date ? getDayOfWeekFromDateStr(session.date) : -1;
+        const dayName = dow >= 0 ? daysBn[dow] || "" : "";
 
         return {
           date: session.date || "",

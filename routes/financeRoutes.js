@@ -17,6 +17,7 @@ const {
 const { getOffDaysMapForMonth } = require("../utils/offDayHelpers");
 const {
   hasCheckedInOnRecord,
+  pickPreferredAttendanceRecord,
   isLeaveRecord,
   formatDhakaTimeCompact,
 } = require("../utils/teacherAttendanceService");
@@ -4019,7 +4020,11 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
           if (!logsByEmailDate.has(emailLower)) {
             logsByEmailDate.set(emailLower, new Map());
           }
-          logsByEmailDate.get(emailLower).set(log.date, log);
+          const tDateMap = logsByEmailDate.get(emailLower);
+          tDateMap.set(
+            log.date,
+            pickPreferredAttendanceRecord(tDateMap.get(log.date), log),
+          );
         }
 
         const leaveByEmailDate = new Map();
@@ -4100,8 +4105,6 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
             const weeklyOff = isWeeklyOffDay(category, dateStr);
             if (instOffDay || weeklyOff) continue;
 
-            totalOfficeDays++;
-
             const log = tLogs.get(dateStr) || null;
             const leaveMeta = tLeaves.get(dateStr) || null;
             const checkedInAny = hasCheckedInOnRecord(log);
@@ -4109,6 +4112,13 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
               !checkedInAny &&
               (isLeaveRecord(log) ||
                 (leaveMeta && leaveMeta.status === "LEAVE"));
+
+            // Do not penalize an in-progress current day as Absent / Shift-Absent before day end
+            if (dateStr === todayStr && !checkedInAny && !isApprovedLeave) {
+              continue;
+            }
+
+            totalOfficeDays++;
 
             if (isApprovedLeave) {
               approvedLeaveDays++;
@@ -4189,7 +4199,12 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
                 }
               }
 
-              if (presentShiftsCount === 0 || missedShiftsCount >= 2) {
+              // On the current day (todayStr), shifts that haven't finished yet should not trigger SHIFT_ABSENT
+              const isTodayInProgress = dateStr === todayStr;
+              if (
+                presentShiftsCount === 0 ||
+                (!isTodayInProgress && missedShiftsCount >= 2)
+              ) {
                 unapprovedAbsentDays++;
                 if (presentShiftsCount > 0) shiftAbsenceDays++;
                 auditLog.push({
