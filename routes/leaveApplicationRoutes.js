@@ -137,6 +137,7 @@ function createLeaveApplicationRoutes(collections, authHelpers = {}, database) {
     if (!doc) return null;
     return {
       ...doc,
+      application_no: doc.application_no ?? null,
       _id: doc._id.toString(),
       id: doc._id.toString(),
     };
@@ -273,8 +274,8 @@ function createLeaveApplicationRoutes(collections, authHelpers = {}, database) {
       });
 
       const now = new Date();
+      // Omit `application_no` while pending (assigned only on Admin approval)
       const doc = {
-        application_no: null,
         yearlySerial: null,
         year,
         leaveType,
@@ -316,8 +317,17 @@ function createLeaveApplicationRoutes(collections, authHelpers = {}, database) {
       });
     } catch (error) {
       console.error("POST /api/leave-applications error:", error);
+      if (error?.code === 11000) {
+        return res.status(409).json({
+          success: false,
+          code: "DUPLICATE_LEAVE_APPLICATION",
+          message: "ডাটাবেজ ডুপ্লিকেট ত্রুটির কারণে ছুটির আবেদন জমা দেওয়া যায়নি।",
+          error: error.message,
+        });
+      }
       return res.status(500).json({
         success: false,
+        code: "LEAVE_APPLICATION_SUBMIT_FAILED",
         message: "ছুটির আবেদন জমা দিতে সমস্যা হয়েছে।",
         error: error.message,
       });

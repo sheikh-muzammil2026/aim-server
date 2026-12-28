@@ -121,17 +121,40 @@ async function connectDB() {
     .catch(() => {});
 
   // শিক্ষক ছুটির আবেদন (leave_applications) ইউনিক ও সার্চ ইনডেক্স
-  collections.leaveApplicationsCollection
-    .createIndex(
-      { application_no: 1 },
-      { unique: true, sparse: true, name: "unique_leave_application_no" },
-    )
-    .catch((idxErr) => {
-      console.warn(
-        "Leave application_no unique index warning:",
-        idxErr?.message || idxErr,
+  // Legacy sparse unique index still indexes explicit `application_no: null`, blocking multiple pending apps.
+  // Self-heal by migrating to a partial unique index that only indexes assigned string values.
+  try {
+    const existingLeaveIndexes = await collections.leaveApplicationsCollection
+      .indexes()
+      .catch(() => []);
+    const legacyAppNoIdx = existingLeaveIndexes.find(
+      (idx) =>
+        idx.name === "unique_leave_application_no" &&
+        !idx.partialFilterExpression,
+    );
+    if (legacyAppNoIdx) {
+      await collections.leaveApplicationsCollection.dropIndex(
+        "unique_leave_application_no",
       );
-    });
+    }
+    await collections.leaveApplicationsCollection.updateMany(
+      { application_no: null },
+      { $unset: { application_no: "" } },
+    );
+    await collections.leaveApplicationsCollection.createIndex(
+      { application_no: 1 },
+      {
+        unique: true,
+        name: "unique_leave_application_no",
+        partialFilterExpression: { application_no: { $type: "string" } },
+      },
+    );
+  } catch (idxErr) {
+    console.warn(
+      "Leave application_no unique index warning:",
+      idxErr?.message || idxErr,
+    );
+  }
   collections.leaveApplicationsCollection
     .createIndex(
       { teacherEmail: 1, year: 1, status: 1 },
