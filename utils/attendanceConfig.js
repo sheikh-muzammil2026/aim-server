@@ -1,27 +1,81 @@
 const institutionConfig = require("../config/institutionConfig");
 
+// Parse "HH:MM" time string safely into { hour, minute }
+function parseTimeHHMM(timeStr, fallbackHour, fallbackMinute) {
+  const match = String(timeStr || "").trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) {
+    return { hour: fallbackHour, minute: fallbackMinute };
+  }
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (
+    !Number.isInteger(hour) ||
+    !Number.isInteger(minute) ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59
+  ) {
+    return { hour: fallbackHour, minute: fallbackMinute };
+  }
+  return { hour, minute };
+}
+
+function toBengaliDigits(value) {
+  const map = { 0: "০", 1: "১", 2: "২", 3: "৩", 4: "৪", 5: "৫", 6: "৬", 7: "৭", 8: "৮", 9: "৯" };
+  return String(value ?? "").replace(/[0-9]/g, (d) => map[d] || d);
+}
+
+function formatCutoffLabels(hour, minute) {
+  const periodEn = hour >= 12 ? "PM" : "AM";
+  const displayHour = hour % 12 === 0 ? 12 : hour % 12;
+  const hh = String(displayHour).padStart(2, "0");
+  const mm = String(minute).padStart(2, "0");
+  const periodBn = hour < 6 ? "ভোর" : hour < 12 ? "সকাল" : hour < 15 ? "দুপুর" : hour < 18 ? "বিকাল" : hour < 20 ? "সন্ধ্যা" : "রাত";
+  return {
+    labelEn: `${hh}:${mm} ${periodEn}`,
+    labelBn: `${periodBn} ${toBengaliDigits(`${hh}:${mm}`)} টা`,
+  };
+}
+
+const geofenceCfg = institutionConfig.attendance?.geofence || institutionConfig.campus;
+const scheduleCfg = institutionConfig.attendance?.schedule || {};
+
+const officeStart = parseTimeHHMM(scheduleCfg.officeStartTime, 9, 0);
+const sunThuCutoff = parseTimeHHMM(
+  scheduleCfg.onTimeCheckInCutoff || scheduleCfg.lastCheckInTime,
+  9,
+  5
+);
+const saturdayCutoff = parseTimeHHMM(
+  scheduleCfg.saturdayCheckInCutoff || scheduleCfg.lastCheckInTime,
+  9,
+  5
+);
+const officeEnd = parseTimeHHMM(scheduleCfg.officeEndTime, 12, 30);
+
 // Fixed Geofence Configuration for Madrasa premises (driven by institutionConfig)
 const MADRASA_LOCATION = {
-  LATITUDE: institutionConfig.campus.latitude,
-  LONGITUDE: institutionConfig.campus.longitude,
-  RADIUS_METERS: institutionConfig.campus.radiusMeters,
-  MAX_ALLOWED_ACCURACY_METERS: institutionConfig.campus.maxAllowedAccuracyMeters,
-  ACCURACY_TOLERANCE_METERS: institutionConfig.campus.accuracyToleranceMeters,
+  LATITUDE: geofenceCfg.latitude,
+  LONGITUDE: geofenceCfg.longitude,
+  RADIUS_METERS: geofenceCfg.radiusMeters,
+  MAX_ALLOWED_ACCURACY_METERS: geofenceCfg.maxAllowedAccuracyMeters,
+  ACCURACY_TOLERANCE_METERS: geofenceCfg.accuracyToleranceMeters,
   NAME: institutionConfig.campus.nameBn,
   ADDRESS: institutionConfig.address.campusAddressBn,
 };
 
-// Attendance Schedule & Rules (Non-Residential Teachers)
-// Office Hours: Sun-Thu 8:40 AM cutoff, Saturday 9:00 AM cutoff; Departure 12:30 PM
+// Attendance Schedule & Rules (Non-Residential Teachers — driven by institutionConfig)
+// Preserves day-wise cutoff structure so Sun-Thu and Saturday can be configured independently.
 const ATTENDANCE_RULES = {
-  OFFICE_START_HOUR: 8,
-  OFFICE_START_MINUTE: 40,
-  ON_TIME_CHECKIN_CUTOFF_HOUR: 8,
-  ON_TIME_CHECKIN_CUTOFF_MINUTE: 40, // Sun-Thu: <= 8:40 AM is 'On Time', > 8:40 AM is 'Late'
-  SATURDAY_CHECKIN_CUTOFF_HOUR: 9,
-  SATURDAY_CHECKIN_CUTOFF_MINUTE: 0, // Saturday: <= 9:00 AM is 'On Time', > 9:00 AM is 'Late'
-  OFFICE_END_HOUR: 12,
-  OFFICE_END_MINUTE: 30, // >= 12:30 PM is 'On Time' departure, < 12:30 PM is 'Early'
+  OFFICE_START_HOUR: officeStart.hour,
+  OFFICE_START_MINUTE: officeStart.minute,
+  ON_TIME_CHECKIN_CUTOFF_HOUR: sunThuCutoff.hour,
+  ON_TIME_CHECKIN_CUTOFF_MINUTE: sunThuCutoff.minute,
+  SATURDAY_CHECKIN_CUTOFF_HOUR: saturdayCutoff.hour,
+  SATURDAY_CHECKIN_CUTOFF_MINUTE: saturdayCutoff.minute,
+  OFFICE_END_HOUR: officeEnd.hour,
+  OFFICE_END_MINUTE: officeEnd.minute,
 };
 
 // Staff Attendance Schedule & Rules (2 Terms Per Day)
@@ -294,7 +348,7 @@ function getActiveShiftIdsForDate(category, dateOrDateStr = new Date()) {
 
 /**
  * Resolves effective check-in cutoff time for non-residential teachers.
- * Saturday: 09:00 AM; Sun-Thu: 08:40 AM
+ * Driven by institutionConfig.attendance.schedule (day-wise Sat vs Sun-Thu preserved).
  */
 function getNonResidentialCheckInCutoff(dateOrDateStr = new Date()) {
   const dow =
@@ -309,20 +363,20 @@ function getNonResidentialCheckInCutoff(dateOrDateStr = new Date()) {
     ? ATTENDANCE_RULES.SATURDAY_CHECKIN_CUTOFF_MINUTE
     : ATTENDANCE_RULES.ON_TIME_CHECKIN_CUTOFF_MINUTE;
   const cutoffMinutes = hour * 60 + minute;
+  const labels = formatCutoffLabels(hour, minute);
   return {
     hour,
     minute,
     cutoffMinutes,
     isSaturday,
-    labelEn: isSaturday ? "09:00 AM" : "08:40 AM",
-    labelBn: isSaturday ? "সকাল ০৯:০০ টা" : "সকাল ০৮:৪০ টা",
+    labelEn: labels.labelEn,
+    labelBn: labels.labelBn,
   };
 }
 
 /**
  * Evaluates arrival check-in status (Non-Residential Teacher)
- * Saturday: <= 09:00 AM is 'On Time', > 09:00 AM is 'Late'
- * Sun-Thu:  <= 08:40 AM is 'On Time', > 08:40 AM is 'Late'
+ * Driven by institutionConfig.attendance.schedule (<= cutoff is 'On Time', > cutoff is 'Late')
  */
 function evaluateCheckInStatus(date = new Date()) {
   const dhaka = getDhakaTime(date);

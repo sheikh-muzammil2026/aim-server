@@ -121,13 +121,33 @@ const institutionConfig = {
   },
 
   campus: {
-    latitude: 24.3812,
-    longitude: 91.4170,
+    latitude: 23.8599413,
+    longitude: 90.5468155,
     radiusMeters: 200,
     maxAllowedAccuracyMeters: 500,
     accuracyToleranceMeters: 50,
     nameBn: "আস-সালাম আইডিয়াল মাদরাসা (AIM) ক্যাম্পাস",
     timezone: "Asia/Dhaka",
+  },
+
+  attendance: {
+    geofence: {
+      latitude: 23.8599413,
+      longitude: 90.5468155,
+      radiusMeters: 200,
+      maxAllowedAccuracyMeters: 500,
+      accuracyToleranceMeters: 50,
+    },
+    // Temporary uniform schedule: all working days (Sat-Thu) start at 09:00 with 09:05 late threshold.
+    // To revert Sun-Thu later, update sunThuStartTime / sunThuCheckInCutoff (e.g. "08:00" / "08:40").
+    schedule: {
+      officeStartTime: "09:00",
+      onTimeCheckInCutoff: "09:05", // Sun-Thu: <= 09:05 AM is 'On Time', > 09:05 AM is 'Late'
+      saturdayStartTime: "09:00",
+      saturdayCheckInCutoff: "09:05", // Saturday: <= 09:05 AM is 'On Time', > 09:05 AM is 'Late'
+      lastCheckInTime: "09:05", // Alias for late check-in cutoff (Asia/Dhaka, UTC+6)
+      officeEndTime: "12:30",
+    },
   },
 
   academics: {

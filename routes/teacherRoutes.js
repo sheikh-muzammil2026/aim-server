@@ -1378,6 +1378,17 @@ function teacherRoutes(collections, authHelpers = {}) {
     }
   });
 
+  // Require geofence verification on mobile devices (checks UA + CH header + explicit desktop flag)
+  const requiresMobileGeofence = (req, body = {}) => {
+    const ua = String(req.headers?.["user-agent"] || "");
+    const chMobile = String(req.headers?.["sec-ch-ua-mobile"] || "");
+    const isMobileHeader =
+      chMobile === "?1" ||
+      /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua);
+    if (isMobileHeader) return true;
+    return body.deviceType !== "desktop";
+  };
+
   /**
    * শিক্ষকের উপস্থিতি হাজিরা (Check-In)
    * Endpoint: POST /api/attendance/check-in
@@ -1439,55 +1450,60 @@ function teacherRoutes(collections, authHelpers = {}) {
         });
       }
 
-      if (lat === undefined || lng === undefined || lat === null || lng === null) {
-        return res.status(400).json({
-          success: false,
-          message: "ডিভাইসের অবস্থান (Latitude ও Longitude) প্রয়োজন।",
-        });
-      }
+      const enforceGeofence = requiresMobileGeofence(req, body);
+      let effectiveLat = null;
+      let effectiveLng = null;
+      let effectiveAccuracy = 0;
+      let geofenceResult = { isValidCoords: true, isInside: true, distance: null };
 
-      const effectiveLat = Number(lat);
-      const effectiveLng = Number(lng);
-      const effectiveAccuracy =
-        Number.isFinite(Number(accuracy)) && Number(accuracy) > 0
-          ? Math.round(Number(accuracy))
-          : 0;
+      if (enforceGeofence) {
+        if (lat === undefined || lng === undefined || lat === null || lng === null) {
+          return res.status(400).json({
+            success: false,
+            message: "ডিভাইসের অবস্থান (Latitude ও Longitude) প্রয়োজন।",
+          });
+        }
 
-      if (
-        effectiveAccuracy > 0 &&
-        MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS &&
-        effectiveAccuracy > MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: `আপনার ডিভাইসের GPS সংকেত অত্যন্ত দুর্বল (Accuracy: ±${effectiveAccuracy} মিটার)। অনুগ্রহ করে খোলা স্থানে গিয়ে পুনরায় লোকেশন রিফ্রেশ করুন।`,
-          accuracy: effectiveAccuracy,
-        });
-      }
+        effectiveLat = Number(lat);
+        effectiveLng = Number(lng);
+        effectiveAccuracy =
+          Number.isFinite(Number(accuracy)) && Number(accuracy) > 0
+            ? Math.round(Number(accuracy))
+            : 0;
 
-      const geofenceResult = isWithinMadrasaGeofence(
-        effectiveLat,
-        effectiveLng,
-        MADRASA_LOCATION.RADIUS_METERS,
-        effectiveAccuracy,
-      );
+        if (
+          effectiveAccuracy > 0 &&
+          MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS &&
+          effectiveAccuracy > MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS
+        ) {
+          return res.status(400).json({
+            success: false,
+            message:
+              "আপনার ডিভাইসের অবস্থান সংকেত দুর্বল। অনুগ্রহ করে খোলা স্থানে গিয়ে পুনরায় চেষ্টা করুন।",
+          });
+        }
 
-      if (!geofenceResult.isValidCoords) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "অবৈধ GPS স্থানাঙ্ক শনাক্ত হয়েছে। অনুগ্রহ করে পুনরায় লোকেশন রিফ্রেশ করুন।",
-        });
-      }
+        geofenceResult = isWithinMadrasaGeofence(
+          effectiveLat,
+          effectiveLng,
+          MADRASA_LOCATION.RADIUS_METERS,
+          effectiveAccuracy,
+        );
 
-      if (!geofenceResult.isInside) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "হাজিরা দিতে আপনাকে অবশ্যই মাদরাসা ক্যাম্পাসের ভেতরে অবস্থান করতে হবে।",
-          distance: geofenceResult.distance,
-          accuracy: effectiveAccuracy,
-        });
+        if (!geofenceResult.isValidCoords) {
+          return res.status(400).json({
+            success: false,
+            message:
+              "অবৈধ GPS স্থানাঙ্ক শনাক্ত হয়েছে। অনুগ্রহ করে পুনরায় লোকেশন রিফ্রেশ করুন।",
+          });
+        }
+
+        if (!geofenceResult.isInside) {
+          return res.status(403).json({
+            success: false,
+            message: "আপনি নির্ধারিত এলাকার বাইরে আছেন।",
+          });
+        }
       }
 
       let checkInStatus = "On Time";
@@ -1502,14 +1518,18 @@ function teacherRoutes(collections, authHelpers = {}) {
 
       // Enforce late check-in reason comment
       if (checkInStatus === "Late" && !checkInComment) {
+        const cutoffInfo = !isMultiShift
+          ? getNonResidentialCheckInCutoff(dateStr)
+          : null;
         return res.status(400).json({
           success: false,
           requiresComment: true,
           status: "Late",
           isSaturday,
-          message: isSaturday && !isMultiShift
-            ? "শনিবার সকাল ৯:০০ টার পর উপস্থিতির কারণে দেরির কারণ উল্লেখ করা বাধ্যতামূলক।"
-            : "দেরিতে উপস্থিতির কারণ উল্লেখ করা বাধ্যতামূলক।",
+          message:
+            !isMultiShift && cutoffInfo?.labelBn
+              ? `${isSaturday ? "শনিবার " : ""}${cutoffInfo.labelBn}-এর পর উপস্থিতির কারণে দেরির কারণ উল্লেখ করা বাধ্যতামূলক।`
+              : "দেরিতে উপস্থিতির কারণ উল্লেখ করা বাধ্যতামূলক।",
         });
       }
 
@@ -1549,12 +1569,14 @@ function teacherRoutes(collections, authHelpers = {}) {
           checkInTime: now.toISOString(),
           checkInStatus: checkInStatus, // 'On Time' | 'Late'
           checkInComment: checkInComment || null,
-          checkInLocation: {
-            lat: effectiveLat,
-            lng: effectiveLng,
-            accuracy: effectiveAccuracy,
-            distance: geofenceResult.distance,
-          },
+          checkInLocation: enforceGeofence
+            ? {
+                lat: effectiveLat,
+                lng: effectiveLng,
+                accuracy: effectiveAccuracy,
+                distance: geofenceResult.distance,
+              }
+            : null,
           checkOutTime: null,
           checkOutStatus: null,
           checkOutLocation: null,
@@ -1613,10 +1635,12 @@ function teacherRoutes(collections, authHelpers = {}) {
           checkInTime: now.toISOString(),
           checkInStatus,
           checkInComment: checkInComment || null,
-          checkInLocation: {
-            lat: effectiveLat,
-            lng: effectiveLng,
-          },
+          checkInLocation: enforceGeofence
+            ? {
+                lat: effectiveLat,
+                lng: effectiveLng,
+              }
+            : null,
           checkOutTime: null,
           checkOutStatus: null,
           checkOutComment: null,
@@ -1737,55 +1761,60 @@ function teacherRoutes(collections, authHelpers = {}) {
         });
       }
 
-      if (lat === undefined || lng === undefined || lat === null || lng === null) {
-        return res.status(400).json({
-          success: false,
-          message: "ডিভাইসের অবস্থান (Latitude ও Longitude) প্রয়োজন।",
-        });
-      }
+      const enforceGeofence = requiresMobileGeofence(req, body);
+      let effectiveLat = null;
+      let effectiveLng = null;
+      let effectiveAccuracy = 0;
+      let geofenceResult = { isValidCoords: true, isInside: true, distance: null };
 
-      const effectiveLat = Number(lat);
-      const effectiveLng = Number(lng);
-      const effectiveAccuracy =
-        Number.isFinite(Number(accuracy)) && Number(accuracy) > 0
-          ? Math.round(Number(accuracy))
-          : 0;
+      if (enforceGeofence) {
+        if (lat === undefined || lng === undefined || lat === null || lng === null) {
+          return res.status(400).json({
+            success: false,
+            message: "ডিভাইসের অবস্থান (Latitude ও Longitude) প্রয়োজন।",
+          });
+        }
 
-      if (
-        effectiveAccuracy > 0 &&
-        MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS &&
-        effectiveAccuracy > MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: `আপনার ডিভাইসের GPS সংকেত অত্যন্ত দুর্বল (Accuracy: ±${effectiveAccuracy} মিটার)। অনুগ্রহ করে খোলা স্থানে গিয়ে পুনরায় লোকেশন রিফ্রেশ করুন।`,
-          accuracy: effectiveAccuracy,
-        });
-      }
+        effectiveLat = Number(lat);
+        effectiveLng = Number(lng);
+        effectiveAccuracy =
+          Number.isFinite(Number(accuracy)) && Number(accuracy) > 0
+            ? Math.round(Number(accuracy))
+            : 0;
 
-      const geofenceResult = isWithinMadrasaGeofence(
-        effectiveLat,
-        effectiveLng,
-        MADRASA_LOCATION.RADIUS_METERS,
-        effectiveAccuracy,
-      );
+        if (
+          effectiveAccuracy > 0 &&
+          MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS &&
+          effectiveAccuracy > MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS
+        ) {
+          return res.status(400).json({
+            success: false,
+            message:
+              "আপনার ডিভাইসের অবস্থান সংকেত দুর্বল। অনুগ্রহ করে খোলা স্থানে গিয়ে পুনরায় চেষ্টা করুন।",
+          });
+        }
 
-      if (!geofenceResult.isValidCoords) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "অবৈধ GPS স্থানাঙ্ক শনাক্ত হয়েছে। অনুগ্রহ করে পুনরায় লোকেশন রিফ্রেশ করুন।",
-        });
-      }
+        geofenceResult = isWithinMadrasaGeofence(
+          effectiveLat,
+          effectiveLng,
+          MADRASA_LOCATION.RADIUS_METERS,
+          effectiveAccuracy,
+        );
 
-      if (!geofenceResult.isInside) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "হাজিরা দিতে আপনাকে অবশ্যই মাদরাসা ক্যাম্পাসের ভেতরে অবস্থান করতে হবে।",
-          distance: geofenceResult.distance,
-          accuracy: effectiveAccuracy,
-        });
+        if (!geofenceResult.isValidCoords) {
+          return res.status(400).json({
+            success: false,
+            message:
+              "অবৈধ GPS স্থানাঙ্ক শনাক্ত হয়েছে। অনুগ্রহ করে পুনরায় লোকেশন রিফ্রেশ করুন।",
+          });
+        }
+
+        if (!geofenceResult.isInside) {
+          return res.status(403).json({
+            success: false,
+            message: "আপনি নির্ধারিত এলাকার বাইরে আছেন।",
+          });
+        }
       }
 
       let checkOutStatus = "On Time";
@@ -1839,10 +1868,12 @@ function teacherRoutes(collections, authHelpers = {}) {
           });
         }
 
-        const checkOutLocation = {
-          lat: effectiveLat,
-          lng: effectiveLng,
-        };
+        const checkOutLocation = enforceGeofence
+          ? {
+              lat: effectiveLat,
+              lng: effectiveLng,
+            }
+          : null;
 
         await teacherAttendanceCollection.updateOne(
           { _id: existing._id },
@@ -1892,10 +1923,12 @@ function teacherRoutes(collections, authHelpers = {}) {
           });
         }
 
-        const checkOutLocation = {
-          lat: effectiveLat,
-          lng: effectiveLng,
-        };
+        const checkOutLocation = enforceGeofence
+          ? {
+              lat: effectiveLat,
+              lng: effectiveLng,
+            }
+          : null;
 
         const updateFields = {
           [`shifts.${shiftId}.checkOutTime`]: now.toISOString(),
