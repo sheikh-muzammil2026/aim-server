@@ -244,7 +244,10 @@ async function findPreviousUnresolvedAbsences({
   const recordByDate = new Map();
   for (const rec of recentRecords) {
     if (rec && rec.date) {
-      recordByDate.set(rec.date, rec);
+      recordByDate.set(
+        rec.date,
+        pickPreferredAttendanceRecord(recordByDate.get(rec.date), rec),
+      );
     }
   }
 

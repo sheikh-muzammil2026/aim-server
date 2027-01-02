@@ -608,9 +608,10 @@ function teacherRoutes(collections, authHelpers = {}) {
           _id: userDoc._id,
           email: userDoc.email,
           fullName: userDoc.name,
-          designation: userDoc.designation || "শিক্ষক",
+          designation: userDoc.designation || userDoc.role || "শিক্ষক",
           profileImage: userDoc.image || "",
           teacherId: userDoc.teacherId || "",
+          createdAt: userDoc.createdAt,
         };
       }
     }
@@ -1378,10 +1379,16 @@ function teacherRoutes(collections, authHelpers = {}) {
     }
   });
 
-  // Require geofence verification on mobile devices (checks UA + CH header + explicit desktop flag)
+  // Require geofence verification on mobile devices (checks forwarded/direct UA + CH header + explicit desktop flag)
   const requiresMobileGeofence = (req, body = {}) => {
-    const ua = String(req.headers?.["user-agent"] || "");
-    const chMobile = String(req.headers?.["sec-ch-ua-mobile"] || "");
+    const ua = String(
+      req.headers?.["x-client-user-agent"] || req.headers?.["user-agent"] || "",
+    );
+    const chMobile = String(
+      req.headers?.["x-client-ch-ua-mobile"] ||
+        req.headers?.["sec-ch-ua-mobile"] ||
+        "",
+    );
     const isMobileHeader =
       chMobile === "?1" ||
       /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua);
@@ -1647,6 +1654,15 @@ function teacherRoutes(collections, authHelpers = {}) {
           checkOutLocation: null,
         };
 
+        const topLevelLocation = enforceGeofence
+          ? {
+              lat: effectiveLat,
+              lng: effectiveLng,
+              accuracy: effectiveAccuracy,
+              distance: geofenceResult.distance,
+            }
+          : null;
+
         let updatedDoc = null;
 
         if (existing) {
@@ -1667,7 +1683,7 @@ function teacherRoutes(collections, authHelpers = {}) {
             updateFields.checkInTime = now.toISOString();
             updateFields.checkInStatus = checkInStatus;
             updateFields.checkInComment = checkInComment || null;
-            updateFields.checkInLocation = { lat: effectiveLat, lng: effectiveLng };
+            updateFields.checkInLocation = topLevelLocation;
           }
           await teacherAttendanceCollection.updateOne(
             { _id: existing._id },
@@ -1687,7 +1703,7 @@ function teacherRoutes(collections, authHelpers = {}) {
             checkInTime: now.toISOString(),
             checkInStatus: checkInStatus,
             checkInComment: checkInComment || null,
-            checkInLocation: { lat: effectiveLat, lng: effectiveLng },
+            checkInLocation: topLevelLocation,
             checkOutTime: null,
             checkOutStatus: null,
             checkOutLocation: null,

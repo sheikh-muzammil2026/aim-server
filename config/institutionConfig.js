@@ -121,8 +121,8 @@ const institutionConfig = {
   },
 
   campus: {
-    latitude: 23.8599413,
-    longitude: 90.5468155,
+    latitude: 24.3812,
+    longitude: 91.417,
     radiusMeters: 200,
     maxAllowedAccuracyMeters: 500,
     accuracyToleranceMeters: 50,
@@ -132,8 +132,8 @@ const institutionConfig = {
 
   attendance: {
     geofence: {
-      latitude: 23.8599413,
-      longitude: 90.5468155,
+      latitude: 24.3812,
+      longitude: 91.417,
       radiusMeters: 200,
       maxAllowedAccuracyMeters: 500,
       accuracyToleranceMeters: 50,
